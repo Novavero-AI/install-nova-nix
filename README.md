@@ -14,16 +14,16 @@ For what to do with nova-nix once it is installed, see
 
 ## On a machine
 
-Linux and macOS:
-
-```sh
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.sh | sh
-```
-
 Windows, in PowerShell:
 
 ```powershell
 irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1 | iex
+```
+
+macOS and Linux:
+
+```sh
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.sh | sh
 ```
 
 Run it as yourself, not with `sudo`: it asks for your password when a step
@@ -79,14 +79,14 @@ and nova-nix needs a store of its own through `--store`.
 
 ### Versions, upgrades and removal
 
-Arguments go after `sh -s --`, or after the script block on Windows:
-
-```sh
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.sh | sh -s -- --version 0.10.0.0
-```
+Arguments go after the script block on Windows, or after `sh -s --`:
 
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1))) -Version 0.10.0.0
+```
+
+```sh
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.sh | sh -s -- --version 0.10.0.0
 ```
 
 | `install.sh` | `install.ps1` | Does |
@@ -195,9 +195,9 @@ or `install.ps1 -StoreOnly` on Windows.
 
 | Platform | Runner | Archive |
 | --- | --- | --- |
-| Linux x64 | `ubuntu-latest` | `nova-nix-linux-x64.tar.gz` |
-| macOS arm64 | `macos-latest` | `nova-nix-macos-arm64.tar.gz` |
 | Windows x64 | `windows-latest` | `nova-nix-windows-x64.zip` |
+| macOS arm64 | `macos-latest` | `nova-nix-macos-arm64.tar.gz` |
+| Linux x64 | `ubuntu-latest` | `nova-nix-linux-x64.tar.gz` |
 
 nova-nix publishes one archive per platform, built on the runner image GitHub
 calls latest for it, so those three are all that exist. On any other platform
