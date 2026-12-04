@@ -70,9 +70,10 @@ Users is fine, and so is the right nova-nix gives its build accounts' local
 group, `nixbld`, to create entries in `C:\nix\store` and nothing else, by an
 entry on that directory alone. A store that is not, or whose owner cannot be read, is left
 alone, and the installer stops before changing anything. A `C:\nix` that
-nova-nix made itself still carries the drive root's grant of modify to every
-signed-in user, so it is refused too: move it aside, and the installer makes
-a new one.
+nova-nix 0.10.0.0 or earlier made itself carries the drive root's grant of
+modify to every signed-in user, so it is refused too: move it aside, and the
+installer makes a new one. One that nova-nix 0.11.0.0 or later made grants
+other users nothing, and the installer accepts it.
 
 Where upstream Nix already manages `/nix/store`, the installer leaves it alone,
 and nova-nix needs a store of its own through `--store`.
