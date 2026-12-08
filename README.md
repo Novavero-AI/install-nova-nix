@@ -161,9 +161,10 @@ jobs:
 
 ### Build a package
 
-The archive ships the package recipes beside the executable, so a build needs
+The package recipes are [nova-pkgs](https://github.com/Novavero-AI/nova-pkgs),
+which nova-nix downloads from the URL on its search path, so a build needs
 nothing checked out. The recipes target Windows, so the job runs on a Windows
-runner. The public cache holds the closure nova-nix's main branch last built,
+runner. The public cache holds the closure nova-pkgs' main branch last built,
 so naming it downloads what it holds and builds only what it lacks.
 
 ```yaml
@@ -172,14 +173,13 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: Novavero-AI/install-nova-nix@v1
-        id: nova
       - run: >-
-          nova-nix build "$BIN/../pkgs/windows/hello.nix"
+          nova-nix build
+          --nix-path nova-pkgs=https://github.com/Novavero-AI/nova-pkgs/archive/main.tar.gz
+          '<nova-pkgs>' -A hello
           --substituter https://cache.novavero.ai
           --trusted-key cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ=
         shell: bash
-        env:
-          BIN: ${{ steps.nova.outputs.bin-dir }}
 ```
 
 ### How it works
@@ -209,7 +209,7 @@ Arm cannot run it.
 
 ## What it installs
 
-The archive unpacks to a single directory holding `bin/`, `share/`, `pkgs/` and
+The archive unpacks to a single directory holding `bin/`, `share/` and
 nova-nix's LICENSE, NOTICE and README.md, and only `bin/` goes on `PATH`.
 
 - `bin/`: the `nova-nix` executable. The Windows build needs only the Windows
@@ -220,8 +220,6 @@ nova-nix's LICENSE, NOTICE and README.md, and only `bin/` goes on `PATH`.
 - `share/`: the bundled `<nix/*>` search path, resolved relative to the
   executable, which is what lets an installed nova-nix build rather than only
   evaluate.
-- `pkgs/`: the package recipes, beside `bin/`; in the action, that is
-  `${{ steps.<id>.outputs.bin-dir }}/../pkgs`.
 
 ## Checksums
 
