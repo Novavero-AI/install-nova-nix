@@ -18,6 +18,12 @@ on:
 permissions:
   contents: read
 
+# The package set the Windows builds take GNU Hello from: nova-pkgs' main,
+# as the README's example names it, downloaded through nova-nix's search
+# path, so nothing is checked out for it.
+env:
+  NOVA_PKGS: https://github.com/Novavero-AI/nova-pkgs/archive/main.tar.gz
+
 jobs:
   # The version input is free text, and the action splices it into its
   # download URL, where a slash or a dot-dot would point it at another
@@ -64,7 +70,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: ./
-        id: nova
         with:
           version: ${{ needs.version.outputs.version }}
 
@@ -86,15 +91,6 @@ jobs:
           set -euo pipefail
           got=$(nova-nix eval --expr 'builtins.typeOf (import <nix/fetchurl.nix>)')
           [ "$got" = '"lambda"' ] || { echo "expected a lambda, got $got" >&2; exit 1; }
-
-      - name: The bundled recipes came with it
-        shell: bash
-        env:
-          BIN_DIR: ${{ steps.nova.outputs.bin-dir }}
-        run: |
-          set -euo pipefail
-          [ -f "${BIN_DIR}/../pkgs/windows/hello.nix" ] \
-            || { echo "no pkgs/ beside ${BIN_DIR}" >&2; exit 1; }
 
       # GITHUB_PATH is written from bash, where RUNNER_TEMP is a Windows path
       # and the entry ends up mixed-separator.  Windows accepts that and MSYS
@@ -136,13 +132,13 @@ jobs:
 
   # Installing and evaluating is not the same as building, and building is
   # most of what someone installs this to do.  The archive carries share/ so
-  # <nix/*> resolves and pkgs/ so there is something to build, and this job
-  # is the one that proves the two work together from a downloaded release.
-  # The toolchain substitutes from the public cache: nova-nix publishes its
-  # Windows closure from every push to main, and fails that run if a fresh
-  # store would build any of it.  Not asserted here: nova-nix builds whatever
-  # the cache lacks, so a gap costs this job minutes, and nova-nix's CI is
-  # where it turns red.
+  # <nix/*> resolves, and this job is the one that proves a downloaded
+  # release builds a package from nova-pkgs with nothing checked out.  The
+  # toolchain substitutes from the public cache: nova-pkgs publishes Hello's
+  # closure from pushes to its main and checks it from a fresh store.  Not
+  # asserted here: nova-nix builds whatever the cache lacks, so a gap costs
+  # this job time rather than failing it, and nova-pkgs' CI is where it
+  # turns red.
   build:
     name: Build a package with it
     needs: version
@@ -151,17 +147,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: ./
-        id: nova
         with:
           version: ${{ needs.version.outputs.version }}
 
-      - name: Build hello from the bundled recipes
+      - name: Build GNU Hello from nova-pkgs
         shell: bash
-        env:
-          BIN: ${{ steps.nova.outputs.bin-dir }}
         run: |
           set -euo pipefail
-          out=$(nova-nix build "$BIN/../pkgs/windows/hello.nix" \
+          out=$(nova-nix build --nix-path "nova-pkgs=${NOVA_PKGS}" '<nova-pkgs>' -A hello \
             --substituter https://cache.novavero.ai \
             --trusted-key cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ= \
             | tail -n1)
@@ -174,24 +167,12 @@ jobs:
         env:
           LC_ALL: C
         run: |
-          # Current releases build GNU Hello through stdenv into bin/; 0.7.0.0
-          # shipped a small demo at the output root, and the second branch
-          # keeps a hand-dispatched run of that release passing.
-          $hello = Join-Path $env:out "bin/hello.exe"
-          $expected = "Hello, world!"
-          if (-not (Test-Path -PathType Leaf $hello)) {
-            $hello = Join-Path $env:out "hello.exe"
-            $expected = "Hello from the first native Windows Nix build."
-          }
-          if (-not (Test-Path -PathType Leaf $hello)) {
-            Write-Error "no bin/hello.exe or hello.exe in $env:out"; exit 1
-          }
+          $hello = Join-Path $env:out 'bin/hello.exe'
+          if (-not (Test-Path -PathType Leaf $hello)) { Write-Error "no bin/hello.exe in $env:out"; exit 1 }
           $got = (& $hello) -join "`n"
           if ($LASTEXITCODE -ne 0) { Write-Error "hello failed with exit code $LASTEXITCODE"; exit 1 }
           Write-Host "output: $got"
-          if ($got -cne $expected) {
-            Write-Error "expected '$expected', got '$got'"; exit 1
-          }
+          if ($got -cne 'Hello, world!') { Write-Error "expected 'Hello, world!', got '$got'"; exit 1 }
 
   # The action sets up the store where nova-nix looks for it, as the
   # installers do on a machine, so the builds here pass no --store. A
@@ -301,10 +282,8 @@ jobs:
         shell: pwsh
         env:
           LC_ALL: C
-          BIN_DIR: ${{ steps.nova.outputs.bin-dir }}
         run: |
-          $recipe = (Resolve-Path -LiteralPath (Join-Path $env:BIN_DIR '..\pkgs\windows\hello.nix')).Path
-          $out = nova-nix build $recipe `
+          $out = nova-nix build --nix-path "nova-pkgs=$env:NOVA_PKGS" '<nova-pkgs>' -A hello `
             --substituter https://cache.novavero.ai `
             --trusted-key cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ= |
             Select-Object -Last 1
@@ -1083,8 +1062,7 @@ jobs:
           LC_ALL: C
         run: |
           $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
-          $recipe = Join-Path $env:LOCALAPPDATA 'Programs\nova-nix\pkgs\windows\hello.nix'
-          $out = nova-nix build $recipe `
+          $out = nova-nix build --nix-path "nova-pkgs=$env:NOVA_PKGS" '<nova-pkgs>' -A hello `
             --substituter https://cache.novavero.ai `
             --trusted-key cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ= |
             Select-Object -Last 1
