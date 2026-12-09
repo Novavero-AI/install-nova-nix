@@ -8,8 +8,10 @@ Downloads a nova-nix release archive and the release's SHA256SUMS, refuses an
 archive that does not match, sets up C:\nix for the store, unpacks the archive
 into %LOCALAPPDATA%\Programs\nova-nix and adds its bin directory to the user
 Path, with the bin directory of nova-nix's default profile,
-%USERPROFILE%\.nix-profile, ahead of it. Run it again to upgrade: the install
-is replaced by the release it names.
+%USERPROFILE%\.nix-profile, ahead of it. It leaves this script in the install
+directory as uninstall.ps1, which removes the install when it is run, and lists
+nova-nix in Windows' installed apps, whose Uninstall runs it. Run this script
+again to upgrade: the install is replaced by the release it names.
 
 Runs in Windows PowerShell 5.1 and PowerShell 7.
 
@@ -24,7 +26,8 @@ download.
 Sets up C:\nix for the store, and installs nothing.
 
 .PARAMETER Uninstall
-Removes nova-nix and the user Path entries this script added. The store is kept.
+Removes nova-nix, its entry in Windows' installed apps and the user Path entries
+this script added. The store is kept.
 
 .PARAMETER RemoveStore
 With -Uninstall, also removes the store in C:\nix\store, and the profiles and
@@ -89,6 +92,22 @@ $NovaNixBuildersCreate = 0x1000A6
 $NovaNixPassingDown = [int][System.Security.AccessControl.AceFlags]'ObjectInherit, ContainerInherit, InheritOnly'
 $FileAttributeDirectory = 0x10
 $FileAttributeReparsePoint = 0x400
+
+# What nova-nix --version prints before the release.
+$NovaNixReportPrefix = 'nova-nix '
+# Settings' Installed apps and Control Panel's Programs and Features list the
+# keys under Uninstall in the user's registry hive, and show these values.
+$NovaNixUninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\nova-nix'
+$NovaNixDisplayName = 'nova-nix'
+$NovaNixPublisher = 'Novavero AI Inc.'
+$NovaNixHomepage = 'https://github.com/Novavero-AI/nova-nix'
+# The script the install keeps in its own folder to remove itself with, and the
+# program that runs it, relative to the system folder.
+$NovaNixUninstallerName = 'uninstall.ps1'
+$NovaNixUninstallShell = 'WindowsPowerShell\v1.0\powershell.exe'
+# The parameters this script declares, which identify it among the script blocks
+# around it.
+$NovaNixInstallerParameters = @('Version', 'From', 'StoreOnly', 'Uninstall', 'RemoveStore')
 
 # SendMessageTimeout arguments that tell every top-level window, Explorer
 # among them, that the environment changed, skipping any that hang.
@@ -187,10 +206,10 @@ function Get-ReportedVersion([string]$Executable, [string]$Expected) {
         throw "the nova-nix in $NovaNixArchive does not run on this machine (exit code $LASTEXITCODE)"
     }
     $reported = ($output | Out-String).Trim()
-    if (-not $reported.StartsWith('nova-nix ', [System.StringComparison]::Ordinal)) {
+    if (-not $reported.StartsWith($NovaNixReportPrefix, [System.StringComparison]::Ordinal)) {
         throw "the nova-nix in $NovaNixArchive reports its version as '$reported'"
     }
-    if ($Expected -and $reported -cne "nova-nix $Expected") {
+    if ($Expected -and $reported -cne "$NovaNixReportPrefix$Expected") {
         throw "$NovaNixArchive holds $reported, not nova-nix $Expected"
     }
     return $reported
@@ -541,11 +560,44 @@ function Test-Install([string]$Path) {
         (Test-Path -LiteralPath (Join-Path $Path 'bin\nova-nix.exe') -PathType Leaf)
 }
 
+# Whether a path is a folder with nothing in it, which has nothing to protect:
+# what an uninstall that stopped after removing its contents leaves.
+function Test-EmptyFolder([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force
+    return ($item -is [System.IO.DirectoryInfo]) -and -not (Test-Link $item) -and
+        ([System.IO.Directory]::GetFileSystemEntries($Path).Count -eq 0)
+}
+
 # Refuses to go on when the install directory holds something else, before
 # anything is downloaded or changed.
 function Assert-InstallRoot([string]$Refusal) {
-    if ((Test-Path -LiteralPath $NovaNixRoot) -and -not (Test-Install $NovaNixRoot)) {
+    if ((Test-Path -LiteralPath $NovaNixRoot) -and -not (Test-Install $NovaNixRoot) -and -not (Test-EmptyFolder $NovaNixRoot)) {
         throw "$NovaNixRoot $Refusal"
+    }
+}
+
+# Whether a path is the install directory or inside it. Case is not told apart,
+# as Windows does not.
+function Test-InsideInstall([string]$Path) {
+    $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+    return $full.Equals($NovaNixRoot, [System.StringComparison]::OrdinalIgnoreCase) -or
+        $full.StartsWith("$NovaNixRoot\", [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+# A folder cannot be removed while a process has it as its working directory,
+# which this one does when it was started in the install directory, as Explorer
+# starts a script in the folder that holds it. The removal would then take every
+# entry in it and fail on the folder itself, leaving an empty one. This process
+# and the session's location, where they are in the install directory, move to
+# the temporary folder first.
+function Move-OutOfInstall {
+    $outside = [System.IO.Path]::GetTempPath()
+    if (Test-InsideInstall ([Environment]::CurrentDirectory)) {
+        [Environment]::CurrentDirectory = $outside
+    }
+    $location = Get-Location
+    if ($location.Provider.Name -eq 'FileSystem' -and (Test-InsideInstall $location.ProviderPath)) {
+        Set-Location -LiteralPath $outside
     }
 }
 
@@ -1244,6 +1296,180 @@ function Uninstall-NovaNixState {
 }
 
 # ---------------------------------------------------------------------------
+# The list of installed apps
+# ---------------------------------------------------------------------------
+#
+# Settings' Installed apps and Control Panel's Programs and Features list a
+# program that has a key under Uninstall in the registry, and run the key's
+# UninstallString to remove it. The key is in the user's hive, so a standard
+# user can write it, and it lists nova-nix for this user alone, as the install is.
+#
+# The command runs the uninstaller the install keeps in its own folder: this
+# script as it was when it installed, so removing needs no download, and removes
+# what that install made, not what a later copy of this script would. Run under
+# that name, this script only uninstalls, and the install it removes is the one
+# that holds it.
+
+# Whether a node of a syntax tree is the script block that declares this
+# script's own parameters.
+function Test-InstallerBlock($Node) {
+    if ($Node -isnot [System.Management.Automation.Language.ScriptBlockAst] -or $null -eq $Node.ParamBlock) {
+        return $false
+    }
+    $declared = @($Node.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
+    foreach ($name in $NovaNixInstallerParameters) {
+        if ($declared -cnotcontains $name) {
+            return $false
+        }
+    }
+    return $true
+}
+
+# This script's own text, whichever way it was run: from a file, as a script
+# block, or through Invoke-Expression, which leaves no file to copy. A
+# function's script block keeps the syntax tree it was compiled from, and every
+# position in a tree returns the whole text it was parsed from. A wrapper such
+# as iex "& { $(irm ...) } -Version 0.10.0.0" parses this script as a block
+# inside its own text, which would run the install again; what is kept is the
+# text of that block, without its braces, which a script holds the same way.
+# None where there is no such block: a host that runs a script one statement at
+# a time, such as a prompt reading it from standard input, gives each function
+# only its own statement.
+function Get-InstallerSource {
+    $block = $MyInvocation.MyCommand.ScriptBlock.Ast
+    while ($null -ne $block -and -not (Test-InstallerBlock $block)) {
+        $block = $block.Parent
+    }
+    if ($null -eq $block) {
+        return $null
+    }
+    if ($null -eq $block.Parent) {
+        return $block.Extent.StartScriptPosition.GetFullScript()
+    }
+    $braced = $block.Extent.Text
+    return $braced.Substring(1, $braced.Length - 2)
+}
+
+# The folder this script is in when it is the uninstaller an install keeps
+# there, and nothing under any other name or when it is not run from a file.
+# The name is what tells that copy from the installer, and the folder it is in
+# is the install it removes, wherever LOCALAPPDATA points when it runs.
+function Get-UninstallerRoot {
+    $path = [string]$MyInvocation.MyCommand.ScriptBlock.File
+    if ($path -and [System.IO.Path]::GetFileName($path) -eq $NovaNixUninstallerName) {
+        return [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($path))
+    }
+}
+
+# Windows PowerShell started from PowerShell 7 inherits its module path, and
+# then fails to load the PowerShell 7 copies of the modules it needs. What starts
+# the uninstaller, Windows or a package manager run from a PowerShell 7 prompt,
+# may be such a parent, so Windows PowerShell's own modules come first in the
+# path of the uninstaller's process. It changes the environment, so it is for
+# the uninstaller, a process of its own, and not for an install run through
+# Invoke-Expression in someone's session. It runs before any command that is not
+# built in is used, and so uses none itself.
+function Initialize-ModulePath {
+    if ($PSVersionTable.PSEdition -ne 'Desktop') {
+        return
+    }
+    $own = "$PSHOME\Modules"
+    if ($env:PSModulePath) {
+        $env:PSModulePath = "$own;$env:PSModulePath"
+    } else {
+        $env:PSModulePath = $own
+    }
+}
+
+# Puts the uninstaller in the unpacked install, so the move that puts the
+# install in place puts it there too. It has a byte order mark, without which
+# Windows PowerShell 5.1 reads a file in the ANSI code page rather than UTF-8.
+function Write-Uninstaller([string]$Staged, [string]$Source) {
+    $path = Join-Path $Staged $NovaNixUninstallerName
+    [System.IO.File]::WriteAllText($path, $Source, [System.Text.UTF8Encoding]::new($true))
+}
+
+# The command line Windows runs to remove the install, in the form it reads an
+# UninstallString: a quoted program, then its arguments. The program is Windows
+# PowerShell, which comes with every Windows, by its full path in the system
+# folder so no PATH entry can stand in for it. A default Windows client refuses
+# to run any script, so its execution policy is bypassed for this run. The
+# quiet form hides the window, for what removes programs with no one at the
+# screen.
+function Get-UninstallCommand([switch]$Quiet) {
+    $shell = Join-Path ([Environment]::SystemDirectory) $NovaNixUninstallShell
+    $window = if ($Quiet) { ' -WindowStyle Hidden' } else { '' }
+    $uninstaller = Join-Path $NovaNixRoot $NovaNixUninstallerName
+    return '"{0}" -NoProfile -ExecutionPolicy Bypass{1} -File "{2}" -Uninstall' -f $shell, $window, $uninstaller
+}
+
+# The size of the install in KB, rounded up, as the registry's EstimatedSize
+# holds it. It lists with .NET, so a failure is the file system's own exception,
+# which the caller catches by type, and not a cmdlet's error record.
+function Get-InstallSize {
+    [long]$bytes = 0
+    $files = [System.IO.DirectoryInfo]::new($NovaNixRoot).EnumerateFiles('*', [System.IO.SearchOption]::AllDirectories)
+    foreach ($file in $files) {
+        $bytes += $file.Length
+    }
+    return [int][Math]::Ceiling([double]$bytes / 1KB)
+}
+
+# Writes the entry, over the one a previous install wrote. NoModify and NoRepair
+# take away the buttons for what this install cannot do. What is written is
+# worked out first, so that a failure to work it out leaves nothing half written.
+function Register-NovaNix([string]$Release) {
+    $strings = [ordered]@{
+        DisplayName = $NovaNixDisplayName
+        DisplayVersion = $Release
+        Publisher = $NovaNixPublisher
+        InstallLocation = $NovaNixRoot
+        DisplayIcon = (Join-Path $NovaNixRoot 'bin\nova-nix.exe')
+        URLInfoAbout = $NovaNixHomepage
+        UninstallString = (Get-UninstallCommand)
+        QuietUninstallString = (Get-UninstallCommand -Quiet)
+    }
+    $numbers = [ordered]@{
+        EstimatedSize = Get-InstallSize
+        NoModify = 1
+        NoRepair = 1
+    }
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($NovaNixUninstallKey)
+    try {
+        foreach ($name in $strings.Keys) {
+            $key.SetValue($name, $strings[$name], [Microsoft.Win32.RegistryValueKind]::String)
+        }
+        foreach ($name in $numbers.Keys) {
+            $key.SetValue($name, $numbers[$name], [Microsoft.Win32.RegistryValueKind]::DWord)
+        }
+    } finally {
+        $key.Close()
+    }
+    Write-Step 'Added nova-nix to the list of installed apps'
+}
+
+# Removes the entry for the install in $NovaNixRoot, whether or not the folder
+# is still there, so one left behind by a folder deleted by hand goes too. An
+# entry for an install somewhere else is that install's, and stays.
+function Unregister-NovaNix {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($NovaNixUninstallKey)
+    if ($null -eq $key) {
+        return
+    }
+    try {
+        $location = [string]$key.GetValue('InstallLocation')
+    } finally {
+        $key.Close()
+    }
+    if ($location -ne $NovaNixRoot) {
+        Write-Step "Left the entry for the install in '$location' in the list of installed apps"
+        return
+    }
+    [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($NovaNixUninstallKey)
+    Write-Step 'Removed nova-nix from the list of installed apps'
+}
+
+# ---------------------------------------------------------------------------
 # Install and uninstall
 # ---------------------------------------------------------------------------
 
@@ -1252,6 +1478,9 @@ function Install-NovaNix([string]$Version, [string]$From) {
     # Before anything is downloaded or unpacked: a store that is refused needs
     # no archive to be refused, and nothing is left to clean up.
     Assert-ExistingStoreOwned
+    # The uninstaller is this script's own text, read before anything is
+    # downloaded. A host that cannot give it installs without one.
+    $uninstaller = Get-InstallerSource
     $programs = Split-Path -Parent $NovaNixRoot
     [void](New-Item -ItemType Directory -Force -Path $programs)
     # Beside the install, so the unpacked archive moves into place by renaming.
@@ -1282,6 +1511,9 @@ function Install-NovaNix([string]$Version, [string]$From) {
         }
         $reported = Get-ReportedVersion -Executable $executable -Expected $Version
 
+        if ($null -ne $uninstaller) {
+            Write-Uninstaller -Staged $staged -Source $uninstaller
+        }
         Install-Store
         Move-Install -Staged $staged
         # The profile's entry is put first after nova-nix's, so it is ahead.
@@ -1300,6 +1532,22 @@ function Install-NovaNix([string]$Version, [string]$From) {
             }
         }
     }
+    if ($null -eq $uninstaller) {
+        Write-Warning 'nova-nix is installed without uninstall.ps1 and an entry in the list of installed apps: this host runs a script one statement at a time, so the installer cannot read its own text to keep a copy. To remove nova-nix, run the installer with -Uninstall.'
+    } else {
+        # The install works without its entry, and has changed the Path by now,
+        # so an entry that cannot be sized or written is a warning and not a
+        # refusal. Only the file system's and the registry's refusals are
+        # caught: anything else is a fault in this script, and is reported as
+        # one. They arrive wrapped in a method invocation error, whose own
+        # message names the call and not the cause.
+        try {
+            Register-NovaNix -Release $reported.Substring($NovaNixReportPrefix.Length)
+        } catch [System.UnauthorizedAccessException], [System.Security.SecurityException], [System.IO.IOException] {
+            $cause = if ($null -ne $_.Exception.InnerException) { $_.Exception.InnerException } else { $_.Exception }
+            Write-Warning "nova-nix is installed, but could not be added to the list of installed apps: $($cause.Message)"
+        }
+    }
     Write-SymlinkWarning
     Write-Step "$reported is installed in $NovaNixRoot."
     Write-Step 'Open a new terminal to use it.'
@@ -1312,6 +1560,7 @@ function Uninstall-NovaNix([switch]$RemoveStore) {
     if ($RemoveStore) {
         Assert-ExistingStoreOwned
     }
+    Move-OutOfInstall
     Remove-UserPath -Directories @((Join-Path $NovaNixRoot 'bin'), $NovaNixProfileBin)
 
     if (Test-Path -LiteralPath $NovaNixRoot) {
@@ -1320,6 +1569,7 @@ function Uninstall-NovaNix([switch]$RemoveStore) {
     } else {
         Write-Step "nova-nix is not installed in $NovaNixRoot"
     }
+    Unregister-NovaNix
 
     if (-not $RemoveStore) {
         if (Test-Path -LiteralPath $NovaNixStore) {
@@ -1364,6 +1614,18 @@ function Invoke-NovaNixInstaller([string]$Version, [string]$From, [switch]$Store
 # Checks the arguments and runs the install, the store setup or the
 # uninstall they ask for.
 function Invoke-InstallerAction([string]$Version, [string]$From, [switch]$StoreOnly, [switch]$Uninstall, [switch]$RemoveStore) {
+    # The uninstaller an install keeps only uninstalls, and the install it
+    # removes is the one that holds it: the folder it is in replaces the one
+    # found from LOCALAPPDATA for every function this one calls.
+    $kept = Get-UninstallerRoot
+    if ($null -ne $kept) {
+        Initialize-ModulePath
+        if ($Version -or $From -or $StoreOnly) {
+            throw "$NovaNixUninstallerName only uninstalls: it takes -RemoveStore, and no -Version, -From or -StoreOnly"
+        }
+        $NovaNixRoot = $kept
+        $Uninstall = $true
+    }
     if ($Version -eq 'latest') {
         $Version = ''
     }
@@ -1398,7 +1660,7 @@ function Invoke-InstallerAction([string]$Version, [string]$From, [switch]$StoreO
         Write-SymlinkWarning
         return
     }
-    if (-not $env:LOCALAPPDATA) {
+    if (-not $NovaNixRoot) {
         throw 'LOCALAPPDATA is not set, so there is no folder to install nova-nix in'
     }
 

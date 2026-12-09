@@ -95,11 +95,32 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero
 | `--version VERSION` | `-Version VERSION` | Installs this release rather than the latest. |
 | `--from DIR` | `-From DIR` | Installs the archive in `DIR`, checked against `DIR`'s `SHA256SUMS`, rather than downloading it. |
 | `--store-only` | `-StoreOnly` | Sets up the store and installs nothing. |
-| `--uninstall` | `-Uninstall` | Removes nova-nix and the `PATH` entries the installer added. The store stays. |
+| `--uninstall` | `-Uninstall` | Removes nova-nix and the `PATH` entries the installer added, and on Windows its entry in Installed apps. The store stays. |
 | `--remove-store` | `-RemoveStore` | With uninstall, removes the store and what the installer set up for it, and the profiles and fetch cache nova-nix keeps for this user. |
 
 Run the installer again to upgrade: it replaces the install with the release
 it names.
+
+On Windows the install is also listed for your account in Settings, under
+Apps, as Installed apps (Apps & features on Windows 10), and in Control Panel's
+Programs and Features. Removing it there is `-Uninstall` without
+`-RemoveStore`, so the store stays. It runs the `uninstall.ps1` the installer
+keeps in the install folder, a copy of the installer that made the install, so
+it needs no download. Run with no arguments, that script uninstalls, and it
+takes `-RemoveStore` but not `-Version`, `-From` or `-StoreOnly`. Windows
+PowerShell runs it with its execution policy bypassed for that run, which a
+Group Policy that restricts scripts overrides. A default Windows client blocks
+a script run by hand, so run it the same way:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\nova-nix\uninstall.ps1"
+```
+
+`-Uninstall` removes the entry too, and installing again replaces it. A host
+that reads a script one statement at a time, such as `powershell -Command -`
+fed from standard input, installs nova-nix without `uninstall.ps1` and the
+entry, and says so; the installer's `-Uninstall` removes that install. Linux and
+macOS have no such list, and `install.sh` adds nothing like it.
 
 `--remove-store` removes the store only once the check above finds it yours,
 and refuses a store, or a directory holding it, that is a link. On macOS it
@@ -216,7 +237,7 @@ Arm cannot run it.
 
 The archive unpacks to a single directory holding `bin/`, `share/`, on Linux
 `libexec/`, and nova-nix's LICENSE, NOTICE and README.md. Only `bin/` goes on
-`PATH`.
+`PATH`. On Windows the installer adds `uninstall.ps1` to that directory.
 
 - `bin/`: the `nova-nix` executable. The Windows build needs only the Windows
   system DLLs. The Linux build loads glibc 2.38 or newer, libm, zlib and GMP

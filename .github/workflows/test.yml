@@ -1213,6 +1213,26 @@ jobs:
           $got = nova-nix --version
           if ($got -cne "nova-nix $env:UPGRADE_FROM") { Write-Error "expected nova-nix $env:UPGRADE_FROM, got $got"; exit 1 }
 
+      # Settings' Installed apps and Control Panel's Programs and Features list
+      # what has a key under Uninstall in the user's hive, and the install
+      # leaves its uninstaller in its own folder. Both are then spoiled, so
+      # that the upgrade below fails unless it writes each again.
+      - name: ${{ env.UPGRADE_FROM }} is listed in installed apps
+        shell: pwsh
+        run: |
+          $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Uninstall\nova-nix', $true)
+          if ($null -eq $key) { throw 'nova-nix is not listed in installed apps' }
+          try {
+            $listed = $key.GetValue('DisplayVersion')
+            if ($listed -cne $env:UPGRADE_FROM) { throw "listed as $listed, not $env:UPGRADE_FROM" }
+            $key.SetValue('DisplayVersion', 'stale', [Microsoft.Win32.RegistryValueKind]::String)
+          } finally {
+            $key.Close()
+          }
+          $uninstaller = Join-Path $env:LOCALAPPDATA 'Programs\nova-nix\uninstall.ps1'
+          if (-not (Test-Path -LiteralPath $uninstaller -PathType Leaf)) { throw "the install left no $uninstaller" }
+          Add-Content -LiteralPath $uninstaller -Value '# stale'
+
       # Through Invoke-Expression, as the one-line install runs it.
       - name: Upgrade to ${{ env.RELEASE }}
         run: |
@@ -1230,6 +1250,63 @@ jobs:
           if ($entries.Count -ne 1) { Write-Error "the user Path holds $($entries.Count) nova-nix entries: $entries"; exit 1 }
           $got = nova-nix --version
           if ($got -cne "nova-nix $env:RELEASE") { Write-Error "expected nova-nix $env:RELEASE, got $got"; exit 1 }
+
+      # The second install wrote over the first's entry, and replaced the
+      # uninstaller with the installer that ran, whichever way the step above
+      # ran it. The two are compared as text: the copy has a byte order mark,
+      # which Get-Content reads past. Each value is of the kind Windows reads:
+      # text, or a DWORD for the size in KB and the two flags that take away
+      # Modify and Repair. The program in each command is Windows PowerShell in
+      # the system folder, which has to be there to run.
+      - name: A second install leaves one entry, with the new release
+        shell: pwsh
+        run: |
+          $uninstallRoot = 'Software\Microsoft\Windows\CurrentVersion\Uninstall'
+          $root = Join-Path $env:LOCALAPPDATA 'Programs\nova-nix'
+          $uninstaller = Join-Path $root 'uninstall.ps1'
+          $parent = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($uninstallRoot)
+          try {
+            $named = @($parent.GetSubKeyNames() | Where-Object {
+                $candidate = $parent.OpenSubKey($_)
+                try { $candidate.GetValue('DisplayName') -ceq 'nova-nix' } finally { $candidate.Close() }
+              })
+          } finally {
+            $parent.Close()
+          }
+          if ($named.Count -ne 1) { throw "installed apps lists nova-nix $($named.Count) times: $($named -join ', ')" }
+          $shell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+          if (-not (Test-Path -LiteralPath $shell -PathType Leaf)) { throw "$shell is not there" }
+          $strings = @{
+            DisplayName = 'nova-nix'
+            DisplayVersion = $env:RELEASE
+            Publisher = 'Novavero AI Inc.'
+            InstallLocation = $root
+            DisplayIcon = (Join-Path $root 'bin\nova-nix.exe')
+            URLInfoAbout = 'https://github.com/Novavero-AI/nova-nix'
+            UninstallString = "`"$shell`" -NoProfile -ExecutionPolicy Bypass -File `"$uninstaller`" -Uninstall"
+            QuietUninstallString = "`"$shell`" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$uninstaller`" -Uninstall"
+          }
+          $kilobytes = [int][Math]::Ceiling((Get-ChildItem -LiteralPath $root -Recurse -File -Force | Measure-Object -Property Length -Sum).Sum / 1KB)
+          $numbers = @{ EstimatedSize = $kilobytes; NoModify = 1; NoRepair = 1 }
+          $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("$uninstallRoot\$($named[0])")
+          try {
+            foreach ($name in $strings.Keys) {
+              $got = $key.GetValue($name)
+              if ($got -cne $strings[$name]) { throw "$name is '$got', not '$($strings[$name])'" }
+              if ($key.GetValueKind($name) -ne 'String') { throw "$name is a $($key.GetValueKind($name)), not a string" }
+            }
+            foreach ($name in $numbers.Keys) {
+              $got = $key.GetValue($name)
+              if ($got -ne $numbers[$name]) { throw "$name is '$got', not '$($numbers[$name])'" }
+              if ($key.GetValueKind($name) -ne 'DWord') { throw "$name is a $($key.GetValueKind($name)), not a DWORD" }
+            }
+          } finally {
+            $key.Close()
+          }
+          if ($kilobytes -le 0) { throw 'EstimatedSize is no size' }
+          if ((Get-Content -Raw -LiteralPath $uninstaller) -cne (Get-Content -Raw -LiteralPath install.ps1)) {
+            throw 'uninstall.ps1 is not the installer that ran'
+          }
 
       # The profile's entry is in the user Path as the registry holds it,
       # with %USERPROFILE% unexpanded, ahead of nova-nix's, and each install
@@ -1564,6 +1641,7 @@ jobs:
 
       - name: Uninstall, keeping the store
         run: |
+          if (-not (Test-Path -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\nova-nix')) { throw 'nova-nix is not listed in installed apps to begin with' }
           & ([scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))) -Uninstall
 
       - name: Only the store is left
@@ -1571,6 +1649,7 @@ jobs:
         run: |
           $root = Join-Path $env:LOCALAPPDATA 'Programs\nova-nix'
           if (Test-Path -LiteralPath $root) { Write-Error "$root is still there"; exit 1 }
+          if (Test-Path -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\nova-nix') { Write-Error 'nova-nix is still listed in installed apps'; exit 1 }
           $entries = @([Environment]::GetEnvironmentVariable('Path', 'User') -split ';' | Where-Object { $_ -like '*nova-nix*' -or $_ -like '*.nix-profile*' })
           if ($entries.Count -ne 0) { Write-Error "the user Path still holds $entries"; exit 1 }
           if (-not (Test-Path -LiteralPath (Join-Path $env:out 'bin\hello.exe'))) { Write-Error 'the store went with it'; exit 1 }
@@ -1590,6 +1669,240 @@ jobs:
           foreach ($path in $kept) {
             if (-not (Test-Entry $path)) { throw "$path went with the uninstall" }
           }
+
+      # What Settings and Programs and Features do with an entry: read a
+      # command from it, a quoted program and its arguments, and start it. It is
+      # started here under a Restricted execution policy, the default on a
+      # Windows client, which only an -ExecutionPolicy in the command gets past.
+      # The helper is a file, which each step that starts a command reads in.
+      - name: Write the helper that starts the commands in installed apps
+        shell: pwsh
+        run: |
+          Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'registered-command.ps1') -Value @'
+          $listed = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\nova-nix'
+
+          function Get-RegisteredCommand([string]$Value) {
+              $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($listed)
+              if ($null -eq $key) { throw 'nova-nix is not listed in installed apps' }
+              try { return [string]$key.GetValue($Value) } finally { $key.Close() }
+          }
+
+          # The command's exit code. Settings starts a command with an environment
+          # that has no PowerShell 7 module path in it, which a PowerShell 7 step
+          # would otherwise pass on to Windows PowerShell, so it is taken out
+          # unless a case asks for it to be inherited.
+          function Start-RegisteredCommand([string]$Command, [string]$WorkingDirectory = '', [switch]$KeepModulePath) {
+              $parsed = [regex]::Match($Command, '\A"(?<program>[^"]+)"(?: (?<arguments>.*))?\z')
+              if (-not $parsed.Success) { throw "not a quoted program and its arguments: $Command" }
+              $start = @{ FilePath = $parsed.Groups['program'].Value; ArgumentList = $parsed.Groups['arguments'].Value; Wait = $true; PassThru = $true; NoNewWindow = $true }
+              if ($WorkingDirectory) { $start.WorkingDirectory = $WorkingDirectory }
+              $policy = $env:PSExecutionPolicyPreference
+              $modulePath = $env:PSModulePath
+              $env:PSExecutionPolicyPreference = 'Restricted'
+              if (-not $KeepModulePath) { $env:PSModulePath = $null }
+              try {
+                  $process = Start-Process @start
+              } finally {
+                  $env:PSExecutionPolicyPreference = $policy
+                  $env:PSModulePath = $modulePath
+              }
+              return $process.ExitCode
+          }
+
+          # The same command line without the bypass, which Restricted must stop,
+          # or what runs under it proves nothing about the bypass.
+          function Assert-RestrictedStops([string]$Command, [string]$Root) {
+              $withoutBypass = $Command -replace ' -ExecutionPolicy Bypass', ''
+              if ($withoutBypass -ceq $Command) { throw "the command does not bypass the execution policy: $Command" }
+              if ((Start-RegisteredCommand $withoutBypass) -eq 0) { throw 'the command ran under a Restricted execution policy with no bypass' }
+              if (-not (Test-Path -LiteralPath $Root)) { throw "the command with no bypass removed $Root" }
+          }
+          '@
+
+      # The command Windows runs removes the install by the uninstaller the
+      # install kept, whichever of its two commands runs. The installer runs as
+      # a file here, the third way it is run. Windows' uninstall is a plain one,
+      # so the store stays: the built package is still in it. The command also
+      # runs from a LOCALAPPDATA with spaces and an apostrophe in it, which the
+      # quoting must carry to the uninstaller; from a working directory inside
+      # the install, as Explorer's Run with PowerShell starts a script, which
+      # holds the folder open until the uninstaller lets go of it; and with the
+      # module path of this PowerShell 7 inherited, as a package manager run
+      # from a PowerShell 7 prompt passes it.
+      - name: The commands in installed apps uninstall, keeping the store
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'registered-command.ps1')
+          $realLocal = $env:LOCALAPPDATA
+          $odd = Join-Path $env:RUNNER_TEMP "Local App's Data"
+          $cases = @(
+            @{ Name = 'UninstallString'; Value = 'UninstallString'; Local = $realLocal },
+            @{ Name = 'QuietUninstallString'; Value = 'QuietUninstallString'; Local = $realLocal },
+            @{ Name = 'UninstallString from an odd LOCALAPPDATA'; Value = 'UninstallString'; Local = $odd },
+            @{ Name = 'UninstallString started in the install folder'; Value = 'UninstallString'; Local = $realLocal; InInstall = $true },
+            @{ Name = 'UninstallString with the inherited module path'; Value = 'UninstallString'; Local = $realLocal; KeepModulePath = $true }
+          )
+          try {
+            foreach ($case in $cases) {
+              $env:LOCALAPPDATA = $case.Local
+              $root = Join-Path $case.Local 'Programs\nova-nix'
+              & '.\install.ps1' -From $env:RELEASE_DIR
+              if (-not (Test-Path -LiteralPath (Join-Path $root 'uninstall.ps1') -PathType Leaf)) { throw "$($case.Name): the install left no uninstaller in $root" }
+              $command = Get-RegisteredCommand $case.Value
+              Write-Host "$($case.Name): $command"
+              Assert-RestrictedStops $command $root
+              $options = @{}
+              if ($case.InInstall) { $options.WorkingDirectory = $root }
+              if ($case.KeepModulePath) { $options.KeepModulePath = $true }
+              $code = Start-RegisteredCommand $command @options
+              if ($code -ne 0) { throw "$($case.Name) exited with code $code" }
+              if (Test-Path -LiteralPath $root) { throw "$($case.Name) left $root" }
+              if (Test-Path -LiteralPath "HKCU:\$listed") { throw "$($case.Name) left nova-nix listed in installed apps" }
+              $entries = @([Environment]::GetEnvironmentVariable('Path', 'User') -split ';' | Where-Object { $_ -like '*nova-nix*' -or $_ -like '*.nix-profile*' })
+              if ($entries.Count -ne 0) { throw "$($case.Name) left $entries in the user Path" }
+              if (-not (Test-Path -LiteralPath (Join-Path $env:out 'bin\hello.exe'))) { throw "$($case.Name) removed the store" }
+            }
+          } finally {
+            $env:LOCALAPPDATA = $realLocal
+            if (Test-Path -LiteralPath $odd) { Remove-Item -LiteralPath $odd -Recurse -Force }
+          }
+
+      # A one-liner can run the installer inside a block of its own, as
+      # iex "& { $(irm ...) } -Version ..." does, which parses it as a block in
+      # a larger script. The uninstaller kept is the installer alone: if it were
+      # the wrapper, the entry's command would install again.
+      - name: An install made inside a wrapper leaves an uninstaller that uninstalls
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'registered-command.ps1')
+          $text = Get-Content -Raw -LiteralPath install.ps1
+          $root = Join-Path $env:LOCALAPPDATA 'Programs\nova-nix'
+          Invoke-Expression "& { $text } -From '$env:RELEASE_DIR'"
+          $kept = Get-Content -Raw -LiteralPath (Join-Path $root 'uninstall.ps1')
+          if ($kept.Trim() -cne $text.Trim()) { throw 'the uninstaller is not the installer alone' }
+          $code = Start-RegisteredCommand (Get-RegisteredCommand 'UninstallString')
+          if ($code -ne 0) { throw "the command exited with code $code" }
+          if (Test-Path -LiteralPath $root) { throw "the command left $root, so it installed again or did not run" }
+          if (Test-Path -LiteralPath "HKCU:\$listed") { throw 'the command left nova-nix listed in installed apps' }
+          if (-not (Test-Path -LiteralPath (Join-Path $env:out 'bin\hello.exe'))) { throw 'the command removed the store' }
+
+      # Run with no arguments, as Explorer's Run with PowerShell or a prompt
+      # runs it, the uninstaller kept in the install uninstalls and does not
+      # install. It removes the install it is in, whatever LOCALAPPDATA says,
+      # and refuses what only the installer does. Nothing is installed from the
+      # release folder after it runs, so the folder that is gone is not made
+      # again.
+      - name: The uninstaller kept in the install uninstalls when it is run bare
+        run: |
+          $realLocal = $env:LOCALAPPDATA
+          $root = Join-Path $realLocal 'Programs\nova-nix'
+          $uninstaller = Join-Path $root 'uninstall.ps1'
+          & '.\install.ps1' -From $env:RELEASE_DIR
+          foreach ($arguments in @(@{ Version = $env:RELEASE }, @{ From = $env:RELEASE_DIR }, @{ StoreOnly = $true })) {
+            $refusal = $null
+            try { & $uninstaller @arguments } catch { $refusal = $_.Exception.Message }
+            if ($null -eq $refusal) { throw "went ahead with $($arguments.Keys -join ', ')" }
+            Write-Host "refused: $refusal"
+            if ($refusal -notlike '*uninstall.ps1 only uninstalls*') { throw "refused for another reason: $refusal" }
+            if (-not (Test-Path -LiteralPath $uninstaller -PathType Leaf)) { throw "$($arguments.Keys -join ', ') took the install away" }
+          }
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'uninstaller-local-app-data'
+          try { & $uninstaller } finally { $env:LOCALAPPDATA = $realLocal }
+          if (Test-Path -LiteralPath $root) { throw "$root is still there" }
+          if (Test-Path -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\nova-nix') { throw 'nova-nix is still listed in installed apps' }
+          $entries = @([Environment]::GetEnvironmentVariable('Path', 'User') -split ';' | Where-Object { $_ -like '*nova-nix*' -or $_ -like '*.nix-profile*' })
+          if ($entries.Count -ne 0) { throw "the user Path still holds $entries" }
+          if (-not (Test-Path -LiteralPath (Join-Path $env:out 'bin\hello.exe'))) { throw 'the uninstaller removed the store' }
+
+      # An entry is a convenience, so an install that cannot write one is still
+      # an install: it warns and finishes. A Deny on setting values stands in
+      # for a hive that refuses the write.
+      - name: An entry that cannot be written does not fail the install
+        run: |
+          $listed = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\nova-nix'
+          $root = Join-Path $env:LOCALAPPDATA 'Programs\nova-nix'
+          $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+          $deny = [System.Security.AccessControl.RegistryAccessRule]::new($user, 'SetValue', 'Deny')
+          [void](New-Item -Path $listed -Force)
+          $acl = Get-Acl -Path $listed
+          $acl.AddAccessRule($deny)
+          Set-Acl -Path $listed -AclObject $acl
+          try {
+            $output = & '.\install.ps1' -From $env:RELEASE_DIR 3>&1
+          } finally {
+            # The Deny on SetValue also refuses the write access Set-Acl and
+            # Remove-Item, which deletes a key as a tree, open the key with.
+            # DeleteSubKey reads the key and deletes it, which takes only DELETE.
+            [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKey('Software\Microsoft\Windows\CurrentVersion\Uninstall\nova-nix', $false)
+          }
+          $warnings = @($output | Where-Object { $_ -is [System.Management.Automation.WarningRecord] } | ForEach-Object { $_.Message })
+          Write-Host "warned: $($warnings -join '; ')"
+          $refused = @($warnings | Where-Object { $_ -like '*could not be added to the list of installed apps*' })
+          if ($refused.Count -ne 1) { throw "expected one warning that the entry could not be written, got $($refused.Count)" }
+          if ($refused[0] -like '*Exception calling*') { throw "the warning gives the method invocation error, not its cause: $($refused[0])" }
+          if ($refused[0] -notlike '*denied*') { throw "the warning does not say why: $($refused[0])" }
+          if (-not (Test-Path -LiteralPath (Join-Path $root 'bin\nova-nix.exe') -PathType Leaf)) { throw 'the install did not finish' }
+          $entries = @([Environment]::GetEnvironmentVariable('Path', 'User') -split ';' | Where-Object { $_ -like "*$root*" })
+          if ($entries.Count -ne 1) { throw "the user Path holds $($entries.Count) entries for $root" }
+          & '.\install.ps1' -Uninstall
+
+      # An entry whose folder is gone, as when it is deleted by hand, names an
+      # uninstaller that is not there. -Uninstall takes the entry away anyway,
+      # but only one that lists the install it removes: an entry that lists an
+      # install somewhere else is that install's.
+      - name: An entry whose folder was deleted by hand goes with -Uninstall
+        run: |
+          $installer = [scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))
+          $listed = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\nova-nix'
+          $root = Join-Path $env:LOCALAPPDATA 'Programs\nova-nix'
+          & $installer -From $env:RELEASE_DIR
+          Remove-Item -LiteralPath $root -Recurse -Force
+          if (-not (Test-Path -LiteralPath $listed)) { throw 'nothing was left listed to take away' }
+          Set-ItemProperty -LiteralPath $listed -Name InstallLocation -Value 'C:\somewhere\else'
+          & $installer -Uninstall
+          if (-not (Test-Path -LiteralPath $listed)) { throw 'took away the entry of an install somewhere else' }
+          Set-ItemProperty -LiteralPath $listed -Name InstallLocation -Value $root
+          & $installer -Uninstall
+          if (Test-Path -LiteralPath $listed) { throw 'the entry outlived its folder' }
+
+      # An uninstall that stopped after it removed what was in the install
+      # folder leaves the folder empty, which holds nothing to protect: an
+      # install goes over it, and -Uninstall takes it away with the entry.
+      - name: An empty install folder is installed over and uninstalled
+        run: |
+          $installer = [scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))
+          $listed = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\nova-nix'
+          $root = Join-Path $env:LOCALAPPDATA 'Programs\nova-nix'
+          [void](New-Item -ItemType Directory -Path $root)
+          & $installer -From $env:RELEASE_DIR
+          if (-not (Test-Path -LiteralPath (Join-Path $root 'bin\nova-nix.exe') -PathType Leaf)) { throw 'the install did not go over the empty folder' }
+          Get-ChildItem -LiteralPath $root -Force | Remove-Item -Recurse -Force
+          if (-not (Test-Path -LiteralPath $listed)) { throw 'the entry went with the contents' }
+          & $installer -Uninstall
+          if (Test-Path -LiteralPath $root) { throw 'the empty folder was left' }
+          if (Test-Path -LiteralPath $listed) { throw 'the entry outlived the empty folder' }
+
+      # A host that runs a script one statement at a time gives each function
+      # only its own statement, so the installer cannot read its own text. Each
+      # statement runs through Invoke-Expression here, as such a host runs it.
+      # The install goes ahead without uninstall.ps1 and the entry, says so, and
+      # the installer's -Uninstall, which the warning names, removes it.
+      - name: An install made one statement at a time works without an entry
+        run: |
+          $root = Join-Path $env:LOCALAPPDATA 'Programs\nova-nix'
+          $listed = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\nova-nix'
+          $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path -LiteralPath install.ps1).Path, [ref]$null, [ref]$null)
+          $Version = ''; $From = $env:RELEASE_DIR; $StoreOnly = $false; $Uninstall = $false; $RemoveStore = $false
+          $output = & {
+            foreach ($statement in $ast.EndBlock.Statements) { Invoke-Expression $statement.Extent.Text }
+          } 3>&1
+          $warnings = @($output | Where-Object { $_ -is [System.Management.Automation.WarningRecord] } | ForEach-Object { $_.Message })
+          Write-Host "warned: $($warnings -join '; ')"
+          $warned = @($warnings | Where-Object { $_ -like '*without uninstall.ps1*-Uninstall*' })
+          if ($warned.Count -ne 1) { throw "expected one warning that there is no uninstaller, got $($warned.Count)" }
+          if (-not (Test-Path -LiteralPath (Join-Path $root 'bin\nova-nix.exe') -PathType Leaf)) { throw 'the install did not finish' }
+          if (Test-Path -LiteralPath (Join-Path $root 'uninstall.ps1')) { throw 'an uninstaller was kept' }
+          if (Test-Path -LiteralPath $listed) { throw 'an entry was written' }
+          & '.\install.ps1' -Uninstall
+          if (Test-Path -LiteralPath $root) { throw 'the -Uninstall the warning names left the install' }
 
       - name: A nova-nix folder that is not an install is left alone
         run: |
@@ -1862,9 +2175,10 @@ jobs:
           $base = "https://github.com/Novavero-AI/nova-nix/releases/download/v$env:RELEASE"
           Invoke-WebRequest -Uri "$base/nova-nix-windows-x64.zip" -OutFile (Join-Path $release 'nova-nix-windows-x64.zip')
           Invoke-WebRequest -Uri "$base/SHA256SUMS" -OutFile (Join-Path $release 'SHA256SUMS')
-          # Run by the user under both PowerShells: install, then write
-          # C:\nix's DACL again after taking an entry out of it as its
-          # owner, then uninstall with the store.
+          # Run by the user under both PowerShells: install, remove it by the
+          # command in installed apps, then write C:\nix's DACL again, after
+          # taking an entry out of it as its owner, by installing again, then
+          # uninstall with the store.
           Set-Content -LiteralPath (Join-Path $env:WORK 'flow.ps1') -Value @'
           $ErrorActionPreference = 'Stop'
           $work = Split-Path -Parent $PSCommandPath
@@ -1873,7 +2187,48 @@ jobs:
           $principal = [System.Security.Principal.WindowsPrincipal]::new([System.Security.Principal.WindowsIdentity]::GetCurrent())
           if ($principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'running elevated' }
           Write-Output "PowerShell $($PSVersionTable.PSVersion) as $([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)"
+          $listed = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\nova-nix'
+          $root = Join-Path $env:LOCALAPPDATA 'Programs\nova-nix'
+          # The entry's command as Windows starts it: a quoted program and its
+          # arguments, under a Restricted execution policy, the default on a
+          # Windows client, which only an -ExecutionPolicy in the command gets
+          # past, and with no PowerShell 7 module path in the environment, as
+          # Settings starts it. The command's exit code.
+          function Start-RegisteredCommand([string]$Command) {
+              $parsed = [regex]::Match($Command, '\A"(?<program>[^"]+)"(?: (?<arguments>.*))?\z')
+              if (-not $parsed.Success) { throw "not a quoted program and its arguments: $Command" }
+              $policy = $env:PSExecutionPolicyPreference
+              $modulePath = $env:PSModulePath
+              $env:PSExecutionPolicyPreference = 'Restricted'
+              $env:PSModulePath = $null
+              try {
+                  $process = Start-Process -FilePath $parsed.Groups['program'].Value -ArgumentList $parsed.Groups['arguments'].Value -Wait -PassThru -NoNewWindow
+              } finally {
+                  $env:PSExecutionPolicyPreference = $policy
+                  $env:PSModulePath = $modulePath
+              }
+              return $process.ExitCode
+          }
+          function Invoke-UninstallCommand {
+              $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($listed)
+              if ($null -eq $key) { throw 'nova-nix is not listed in installed apps' }
+              try { $command = [string]$key.GetValue('UninstallString') } finally { $key.Close() }
+              # The same command line without the bypass, which Restricted must
+              # stop, or what runs under it proves nothing about the bypass.
+              $withoutBypass = $command -replace ' -ExecutionPolicy Bypass', ''
+              if ($withoutBypass -ceq $command) { throw "the command does not bypass the execution policy: $command" }
+              if ((Start-RegisteredCommand $withoutBypass) -eq 0) { throw 'the command ran under a Restricted execution policy with no bypass' }
+              if (-not (Test-Path -LiteralPath $root)) { throw "the command with no bypass removed $root" }
+              $code = Start-RegisteredCommand $command
+              if ($code -ne 0) { throw "the uninstall command exited with code $code" }
+          }
           & $installer -From $release
+          if (-not (Test-Path -LiteralPath "HKCU:\$listed")) { throw 'the install is not listed in installed apps' }
+          if (-not (Test-Path -LiteralPath (Join-Path $root 'uninstall.ps1') -PathType Leaf)) { throw 'the install left no uninstaller' }
+          Invoke-UninstallCommand
+          if (Test-Path -LiteralPath $root) { throw "the uninstall command left $root" }
+          if (Test-Path -LiteralPath "HKCU:\$listed") { throw 'the uninstall command left nova-nix listed in installed apps' }
+          if (-not (Test-Path -LiteralPath 'C:\nix' -PathType Container)) { throw 'the uninstall command removed the store' }
           icacls 'C:\nix'
           $acl = Get-Acl -LiteralPath 'C:\nix'
           if (-not $acl.AreAccessRulesProtected) { throw 'C:\nix inherits from C:\' }
@@ -1893,8 +2248,10 @@ jobs:
           $restored = (Get-Acl -LiteralPath 'C:\nix').GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]) |
             Where-Object { $_.IdentityReference.Value -eq $users.Value }
           if (-not $restored) { throw "the installer did not write C:\nix's DACL again" }
+          if (-not (Test-Path -LiteralPath "HKCU:\$listed")) { throw 'the second install is not listed in installed apps' }
           & $installer -Uninstall -RemoveStore
           if (Test-Path -LiteralPath 'C:\nix') { throw 'C:\nix is still there' }
+          if (Test-Path -LiteralPath "HKCU:\$listed") { throw 'uninstalling left nova-nix listed in installed apps' }
           Write-Output 'ok'
           '@
           Set-Content -LiteralPath (Join-Path $env:WORK 'run.ps1') -Value @'
