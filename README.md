@@ -96,7 +96,7 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero
 | `--from DIR` | `-From DIR` | Installs the archive in `DIR`, checked against `DIR`'s `SHA256SUMS`, rather than downloading it. |
 | `--store-only` | `-StoreOnly` | Sets up the store and installs nothing. |
 | `--uninstall` | `-Uninstall` | Removes nova-nix and the `PATH` entries the installer added. The store stays. |
-| `--remove-store` | `-RemoveStore` | With uninstall, removes the store and what the installer set up for it. |
+| `--remove-store` | `-RemoveStore` | With uninstall, removes the store and what the installer set up for it, and the profiles and fetch cache nova-nix keeps for this user. |
 
 Run the installer again to upgrade: it replaces the install with the release
 it names.
@@ -104,7 +104,12 @@ it names.
 `--remove-store` removes the store only once the check above finds it yours,
 and refuses a store, or a directory holding it, that is a link. On macOS it
 deletes only the volume its own records name, never one it has no record of,
-such as one with the same name on another disk.
+such as one with the same name on another disk. A profile, its generations and
+its lock file are removed only where the profile's links lead into the store,
+since upstream Nix keeps its profiles in the same places; any other link is
+left, and named. The profiles and the fetch cache stay while a store is left in
+place, which on macOS includes a volume with the store's name that it has no
+record of in the system's own container, since that may hold one.
 
 ## In GitHub Actions
 

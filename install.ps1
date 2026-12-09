@@ -27,7 +27,8 @@ Sets up C:\nix for the store, and installs nothing.
 Removes nova-nix and the user Path entries this script added. The store is kept.
 
 .PARAMETER RemoveStore
-With -Uninstall, also removes the store in C:\nix\store.
+With -Uninstall, also removes the store in C:\nix\store, and the profiles and
+fetch cache nova-nix keeps for this user.
 
 .EXAMPLE
 powershell -c "irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1 | iex"
@@ -61,6 +62,18 @@ if ($env:LOCALAPPDATA) {
 # unexpanded, so it follows the user's profile folder, and ahead of everything
 # there, nova-nix's own bin included, as upstream Nix puts a profile first.
 $NovaNixProfileBin = '%USERPROFILE%\.nix-profile\bin'
+# What nova-nix keeps for this user besides the store: the default profile's
+# link in the home folder, the profiles under its state folder, and the
+# fetches it recorded under the user cache folder.
+$NovaNixProfileLink = '.nix-profile'
+$NovaNixProfilesFolder = 'profiles'
+$NovaNixDefaultProfile = 'profile'
+$NovaNixCacheName = 'nova-nix'
+# Where nova-nix puts the home of a user whose USERPROFILE is not set.
+$NovaNixDefaultHome = 'C:\Users\Default'
+# The most links followed along one chain before it is taken for a loop and
+# left. A chain nova-nix makes is three links long, so this is well clear of it.
+$NovaNixMaxLinkHops = 40
 # nova-nix keeps its store in C:\nix\store whatever the system drive is, and
 # only its --store option moves it.
 $NovaNixStoreRoot = 'C:\nix'
@@ -500,9 +513,12 @@ function Get-EntryAttribute([string]$Path) {
 # deleted through such a handle too, so a link or junction there at that
 # moment is removed itself and never followed. The listing goes by path, so
 # a junction put in place of a directory between that read and the listing
-# would be listed through: what this removes is this user's install, or a
-# store the checks before it have shown no other account can change, so
-# only this user or an administrator could make that swap.
+# would be listed through: what this removes is this user's install, a store
+# the checks before it have shown no other account can change, or the fetch
+# cache in this user's cache folder, so only this user or an administrator
+# could make that swap, unless this user has shared that folder. An entry that
+# something else may change is removed with [NovaNix.Entry]::Remove instead,
+# which takes that entry and nothing below it.
 function Remove-Tree {
     [CmdletBinding(SupportsShouldProcess)]
     param([Parameter(Mandatory)][string]$Path)
@@ -962,6 +978,272 @@ function Write-SymlinkWarning {
 }
 
 # ---------------------------------------------------------------------------
+# What nova-nix keeps for this user
+# ---------------------------------------------------------------------------
+#
+# Besides the store, nova-nix keeps its profiles in a state folder and the
+# fetches it recorded in a cache folder, in the places upstream Nix uses, so a
+# real Nix install can hold the same places. -RemoveStore removes the cache
+# folder and each profile link and generation that leads into the store, which
+# are dead once it is gone. A link that leads anywhere else is left, and named.
+
+# Whether a path is absolute and on a drive: a drive letter and a separator. A
+# UNC path is not taken, since entries are opened with the \\?\ prefix, which
+# a UNC path does not take in that form.
+function Test-DrivePath([string]$Path) {
+    return $Path -match '\A[A-Za-z]:[\\/]'
+}
+
+# The full form of a path on a drive, without a trailing separator unless it is
+# the drive's root. A path that ends in a separator names what a link there
+# leads to, where the entry to look at is the link.
+function Get-NormalizedPath([string]$Path) {
+    $full = [System.IO.Path]::GetFullPath($Path)
+    if ($full.Length -gt 3) {
+        return $full.TrimEnd('\')
+    }
+    return $full
+}
+
+# The folders nova-nix makes to keep this user's profiles in, the state folder
+# first: NIX_STATE_HOME as it is set, else nix\state in the Local AppData known
+# folder, which nova-nix asks Windows for and never reads from LOCALAPPDATA.
+# None where that is not a path on a drive, which names no place to look in.
+function Get-NovaNixStateFolder {
+    $named = [Environment]::GetEnvironmentVariable('NIX_STATE_HOME')
+    if ($null -ne $named) {
+        if (Test-DrivePath $named) {
+            return Get-NormalizedPath $named
+        }
+        return
+    }
+    $localAppData = [Environment]::GetFolderPath('LocalApplicationData')
+    if (-not (Test-DrivePath $localAppData)) {
+        return
+    }
+    $outer = [System.IO.Path]::Combine((Get-NormalizedPath $localAppData), 'nix')
+    return @([System.IO.Path]::Combine($outer, 'state'), $outer)
+}
+
+# The folder nova-nix keeps its recorded fetches in: nova-nix in the user cache
+# folder, which is XDG_CACHE_HOME when nova-nix reads it as absolute and the
+# Local AppData known folder otherwise. It reads a drive and a separator, or
+# two separators, a UNC path among them, as absolute, and a path of one
+# separator, \cache or /cache, as relative to the current drive, so not taken.
+# None where the folder named is absolute and not on a drive, since a cache
+# there is not the default one to take in its place.
+function Get-NovaNixCacheFolder {
+    $base = [Environment]::GetEnvironmentVariable('XDG_CACHE_HOME')
+    if ($base -notmatch '\A([A-Za-z]:[\\/]|[\\/]{2})') {
+        $base = [Environment]::GetFolderPath('LocalApplicationData')
+    }
+    if (Test-DrivePath $base) {
+        return [System.IO.Path]::Combine((Get-NormalizedPath $base), $NovaNixCacheName)
+    }
+}
+
+# The user's home as nova-nix finds it: USERPROFILE as it is set, else the
+# default user's profile folder. None where that is not a path on a drive.
+function Get-NovaNixHomeFolder {
+    $named = [Environment]::GetEnvironmentVariable('USERPROFILE')
+    if ($null -eq $named) {
+        $named = $NovaNixDefaultHome
+    }
+    if (Test-DrivePath $named) {
+        return Get-NormalizedPath $named
+    }
+}
+
+# Whether an entry is at a path, a link that leads nowhere included: $true or
+# $false, or $null where Windows cannot open the path for any reason but that
+# nothing is there, such as a drive with no media or a share it cannot reach.
+function Get-EntryPresence([string]$Path) {
+    Import-EntryNative
+    try {
+        return [NovaNix.Entry]::Exists($Path)
+    } catch [System.InvalidOperationException] {
+        return $null
+    }
+}
+
+# Whether a path is a link. A path that is not there, or that Windows cannot
+# open, is not.
+function Test-LinkEntry([string]$Path) {
+    Import-EntryNative
+    try {
+        return [NovaNix.Entry]::Exists($Path) -and
+            [bool]((Get-EntryAttribute $Path) -band $FileAttributeReparsePoint)
+    } catch [System.InvalidOperationException] {
+        return $false
+    }
+}
+
+# The path a link leads to, in full form: its target, taken from the folder of
+# the link when that is relative. $null for a target that is empty, rooted
+# without a drive, or has a . or .. component, which Windows resolves before it
+# looks at the links between, and for a link or target Windows cannot read or
+# form a path from: reading a target reopens the link by its path, and a target
+# can name a stream or hold a character a path cannot.
+function Get-LinkNextHop([string]$Link) {
+    try {
+        # The target as the link holds it, with the prefix of an extended-length path taken off.
+        $target = [string](@(([System.IO.DirectoryInfo]::new($Link)).Target)[0]) -replace '/', '\' -replace '\A\\(\?\?|\\\?)\\', ''
+        if (-not $target -or $target -match '(\A|\\)\.\.?(\\|\z)') {
+            return $null
+        }
+        if ([System.IO.Path]::IsPathRooted($target)) {
+            if (Test-DrivePath $target) {
+                return Get-NormalizedPath $target
+            }
+            return $null
+        }
+        return Get-NormalizedPath ([System.IO.Path]::Combine([System.IO.Path]::GetDirectoryName($Link), $target))
+    } catch [System.ComponentModel.Win32Exception], [System.NotSupportedException], [System.ArgumentException], [System.IO.IOException], [System.UnauthorizedAccessException] {
+        return $null
+    }
+}
+
+# Where the chain of links from a path ends: the first entry on it that is not
+# a link, which need not exist. $null for a chain of more than
+# $NovaNixMaxLinkHops links, for an entry on it that Windows cannot open for any
+# reason but that it is not there, and for a link whose next hop is $null.
+function Get-LinkChainEnd([string]$Path) {
+    Import-EntryNative
+    $current = $Path
+    for ($hop = 0; $hop -le $NovaNixMaxLinkHops; $hop++) {
+        try {
+            $isLink = [NovaNix.Entry]::Exists($current) -and
+                [bool]((Get-EntryAttribute $current) -band $FileAttributeReparsePoint)
+        } catch [System.InvalidOperationException] {
+            return $null
+        }
+        if (-not $isLink) {
+            return $current
+        }
+        $current = Get-LinkNextHop $current
+        if (-not $current) {
+            return $null
+        }
+    }
+    return $null
+}
+
+# Whether a path is inside the store, spelled as nova-nix writes a store path
+# in a link: C:\nix\store, a separator and a name. Case is not told apart, as
+# Windows does not, and a path with a . or .. component is not inside, since it
+# could lead out of it.
+function Test-InsideStore([string]$Path) {
+    $inside = "$NovaNixStore\"
+    return ($Path.Length -gt $inside.Length) -and
+        $Path.StartsWith($inside, [System.StringComparison]::OrdinalIgnoreCase) -and
+        ($Path -notmatch '(\A|\\)\.\.?(\\|\z)')
+}
+
+# Whether a path is a link whose chain of links ends inside the store.
+function Test-LinkIntoStore([string]$Path) {
+    return (Test-LinkEntry $Path) -and (Test-InsideStore (Get-LinkChainEnd $Path))
+}
+
+# Removes each of the links whose chain of links ends inside the store, never
+# what one leads to, and says of each of the others that is there that it is
+# left. Every chain is read before any link is removed, so that removing one
+# does not cut the chain another follows. The lock file nova-nix leaves beside
+# a profile goes with its link. Each is removed as the one entry it is, and
+# not as a tree: if something else has put a folder with contents in its place
+# since it was read, removing it fails and the folder is not touched.
+function Remove-LinkIntoStore {
+    [CmdletBinding(SupportsShouldProcess)]
+    param([Parameter(Mandatory)][string[]]$Path)
+
+    if (-not $PSCmdlet.ShouldProcess(($Path -join ', '), 'Remove')) {
+        return
+    }
+    Import-EntryNative
+    $leading = @($Path | Where-Object { Test-LinkIntoStore $_ })
+    foreach ($candidate in $Path) {
+        # Left and named unless it is known to be gone.
+        if (($leading -notcontains $candidate) -and ($false -ne (Get-EntryPresence $candidate))) {
+            Write-Step "Left $candidate in place: it is not a link into $NovaNixStore"
+        }
+    }
+    foreach ($link in $leading) {
+        [NovaNix.Entry]::Remove($link)
+        Write-Step "Removed $link"
+        $lock = "$link.lock"
+        if ([System.IO.File]::Exists($lock)) {
+            [NovaNix.Entry]::Remove($lock)
+            Write-Step "Removed $lock"
+        }
+    }
+}
+
+# Removes a folder once nothing is in it, and says when something is. A link
+# in its place is not a folder of nova-nix's, and is not looked at. The folder
+# is removed as the one entry it is, which fails on a folder that has gained
+# contents since it was read, and takes nothing below it.
+function Remove-EmptyDirectory {
+    [CmdletBinding(SupportsShouldProcess)]
+    param([Parameter(Mandatory)][string]$Path)
+
+    if (-not $PSCmdlet.ShouldProcess($Path, 'Remove')) {
+        return
+    }
+    Import-EntryNative
+    $folder = [System.IO.DirectoryInfo]::new($Path)
+    if (-not $folder.Exists -or (Test-Link $folder)) {
+        return
+    }
+    if ([System.IO.Directory]::GetFileSystemEntries($folder.FullName).Count -eq 0) {
+        [NovaNix.Entry]::Remove($folder.FullName)
+        Write-Step "Removed $Path"
+    } else {
+        Write-Step "Left $Path in place: it holds more than nova-nix's profiles"
+    }
+}
+
+# Removes the fetch cache and the profiles nova-nix keeps for this user, once
+# the store is gone. A cache that is a link is removed as the link, and what it
+# leads to is left. The links are the default profile's, in the home folder and
+# in the state folder, and each link in the profiles folder, which is not
+# entered when it is itself a link.
+function Uninstall-NovaNixState {
+    Import-EntryNative
+    $cache = Get-NovaNixCacheFolder
+    if (-not $cache) {
+        Write-Step "Left nova-nix's fetch cache in place: where it keeps it is not a path on a drive"
+    } else {
+        $presence = Get-EntryPresence $cache
+        if ($null -eq $presence) {
+            Write-Step "Left $cache in place: Windows cannot open it"
+        } elseif ($presence) {
+            Remove-Tree -Path $cache
+            Write-Step "Removed $cache"
+        }
+    }
+    $userHome = Get-NovaNixHomeFolder
+    $made = @(Get-NovaNixStateFolder)
+    if (-not $userHome -or $made.Count -eq 0) {
+        Write-Step "Left nova-nix's profiles in place: where it keeps them is not a path on a drive"
+        return
+    }
+    $state = $made[0]
+    $profiles = [System.IO.Path]::Combine($state, $NovaNixProfilesFolder)
+    $candidates = @(
+        [System.IO.Path]::Combine($userHome, $NovaNixProfileLink),
+        [System.IO.Path]::Combine($state, $NovaNixDefaultProfile)
+    )
+    $folder = [System.IO.DirectoryInfo]::new($profiles)
+    if ($folder.Exists -and -not (Test-Link $folder)) {
+        $candidates += @([System.IO.Directory]::GetFileSystemEntries($folder.FullName) |
+                Where-Object { Test-LinkEntry $_ })
+    }
+    Remove-LinkIntoStore -Path $candidates
+    foreach ($directory in (@($profiles) + $made)) {
+        Remove-EmptyDirectory -Path $directory
+    }
+}
+
+# ---------------------------------------------------------------------------
 # Install and uninstall
 # ---------------------------------------------------------------------------
 
@@ -1058,6 +1340,7 @@ function Uninstall-NovaNix([switch]$RemoveStore) {
             Write-Step "Left $NovaNixStoreRoot in place: it holds more than the store"
         }
     }
+    Uninstall-NovaNixState
 }
 
 function Invoke-NovaNixInstaller([string]$Version, [string]$From, [switch]$StoreOnly, [switch]$Uninstall, [switch]$RemoveStore) {
