@@ -209,8 +209,9 @@ Arm cannot run it.
 
 ## What it installs
 
-The archive unpacks to a single directory holding `bin/`, `share/` and
-nova-nix's LICENSE, NOTICE and README.md, and only `bin/` goes on `PATH`.
+The archive unpacks to a single directory holding `bin/`, `share/`, on Linux
+`libexec/`, and nova-nix's LICENSE, NOTICE and README.md. Only `bin/` goes on
+`PATH`.
 
 - `bin/`: the `nova-nix` executable. The Windows build needs only the Windows
   system DLLs. The Linux build loads glibc 2.38 or newer, libm, zlib and GMP
@@ -220,6 +221,7 @@ nova-nix's LICENSE, NOTICE and README.md, and only `bin/` goes on `PATH`.
 - `share/`: the bundled `<nix/*>` search path, resolved relative to the
   executable, which is what lets an installed nova-nix build rather than only
   evaluate.
+- `libexec/`, on Linux: the shell a sandboxed build runs as `/bin/sh`.
 
 ## Checksums
 
