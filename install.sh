@@ -29,6 +29,17 @@ download_retries=3
 usage_status=2
 root_uid=0
 
+# What nova-nix keeps for this user besides the store: the default profile's
+# link in the home directory, the profiles under its state directory, and the
+# fetches it recorded under the user cache directory.
+profile_link=.nix-profile
+profiles_dir=profiles
+default_profile=profile
+cache_dir_name=nova-nix
+# The most links followed along one chain before it is taken for a loop and
+# left. A chain nova-nix makes is three links long, so this is well clear of it.
+max_link_hops=40
+
 # The line added to each shell startup file for a directory under HOME. It
 # expands HOME when the shell starts and adds the directory only once, so a
 # file read twice leaves PATH as it was.
@@ -108,7 +119,8 @@ Usage: install.sh [--version VERSION | --from DIR]
   --from DIR         install the archive in DIR, checked against DIR/SHA256SUMS
   --store-only       set up /nix for the store, and install nothing
   --uninstall        remove nova-nix and the PATH lines this script added
-  --remove-store     with --uninstall, also remove /nix/store and its setup
+  --remove-store     with --uninstall, also remove /nix/store and its setup, and
+                     the profiles and fetch cache nova-nix keeps for this user
   -h, --help         show this help
 
 Run it again to upgrade: the install is replaced by the release it names.
@@ -1110,7 +1122,170 @@ remove_store_macos() {
   unrecorded=$(labeled_volumes) || exit 1
   if [ -n "${unrecorded}" ]; then
     say "A volume named '${volume_label}' in ${container} has no record from this installer, so it is left in place: ${unrecorded}"
+    store_kept=yes
   fi
+}
+
+# ---------------------------------------------------------------------------
+# What nova-nix keeps for this user
+# ---------------------------------------------------------------------------
+#
+# Besides the store, nova-nix keeps its profiles in a state directory and the
+# fetches it recorded in a cache directory, in the places upstream Nix uses, so
+# a real Nix install can hold the same places. --remove-store removes the cache
+# directory and each profile link and generation that leads into the store,
+# which are dead once it is gone. A link that leads anywhere else is left, and
+# named.
+
+# Prints the directory nova-nix keeps this user's profiles in, as it finds it:
+# NIX_STATE_HOME, else XDG_STATE_HOME/nix, else ~/.local/state/nix, a variable
+# taken as it is set, an empty one included. Prints nothing when that variable
+# is not an absolute path, which names no one place. Trailing slashes are cut,
+# since a path that ends in one names what a link there leads to, and not the
+# link, to a test for a link and to rmdir alike.
+state_dir() {
+  if [ -n "${NIX_STATE_HOME+set}" ]; then
+    state_base=${NIX_STATE_HOME}
+    state_nested=
+  elif [ -n "${XDG_STATE_HOME+set}" ]; then
+    state_base=${XDG_STATE_HOME}
+    state_nested=/nix
+  else
+    state_base=${HOME}
+    state_nested=/.local/state/nix
+  fi
+  case ${state_base} in
+    /*) ;;
+    *) return 0 ;;
+  esac
+  while [ "${state_base}" != "${state_base%/}" ]; do
+    state_base=${state_base%/}
+  done
+  state_path=${state_base}${state_nested}
+  printf '%s\n' "${state_path:-/}"
+}
+
+# Prints the directory nova-nix keeps its recorded fetches in: nova-nix in the
+# user cache directory, which is XDG_CACHE_HOME when that is an absolute path
+# and ~/.cache otherwise.
+cache_dir() {
+  case ${XDG_CACHE_HOME:-} in
+    /*) printf '%s\n' "${XDG_CACHE_HOME}/${cache_dir_name}" ;;
+    *) printf '%s\n' "${HOME}/.cache/${cache_dir_name}" ;;
+  esac
+}
+
+# Prints where the chain of links from $1 ends: the first path on it that is
+# not a link, which need not exist. A relative target is taken from the
+# directory of the link that holds it. Fails for a chain of more than
+# max_link_hops links, or a link that cannot be read.
+link_chain_end() {
+  chain_at=$1
+  hops=0
+  while [ -L "${chain_at}" ]; do
+    hops=$((hops + 1))
+    [ "${hops}" -le "${max_link_hops}" ] || return 1
+    hop_target=$(readlink "${chain_at}") || return 1
+    case ${hop_target} in
+      /*) chain_at=${hop_target} ;;
+      *) chain_at=${chain_at%/*}/${hop_target} ;;
+    esac
+  done
+  printf '%s\n' "${chain_at}"
+}
+
+# Whether path $1 is inside the store, spelled as nova-nix writes a store path
+# in a link: the store, then a name. A path with a . or .. component is not,
+# since it could lead out of it.
+inside_store() {
+  case $1 in
+    */. | */.. | */./* | */../*) return 1 ;;
+    "${store}"/?*) return 0 ;;
+  esac
+  return 1
+}
+
+# Whether $1 is a link whose chain of links ends inside the store.
+leads_into_store() {
+  [ -L "$1" ] || return 1
+  link_end=$(link_chain_end "$1") || return 1
+  inside_store "${link_end}"
+}
+
+# Removes each of the links $@ whose chain of links ends inside the store,
+# never what one leads to, and says of each of the others that is there that it
+# is left. Every chain is read before any link is removed, so that removing one
+# does not cut the chain another follows: the links to remove are collected by
+# taking each from the front of $@ and putting it back at the end when it goes.
+# The lock file nova-nix leaves beside a profile goes with its link.
+remove_links_into_store() {
+  pending=$#
+  while [ "${pending}" -gt 0 ]; do
+    if leads_into_store "$1"; then
+      set -- "$@" "$1"
+    elif [ -e "$1" ] || [ -L "$1" ]; then
+      say "Left $1 in place: it is not a link into ${store}"
+    fi
+    shift
+    pending=$((pending - 1))
+  done
+  for link in "$@"; do
+    rm -f "${link}" || die "could not remove ${link}"
+    say "Removed ${link}"
+    if [ -f "${link}.lock" ]; then
+      rm -f "${link}.lock" || die "could not remove ${link}.lock"
+      say "Removed ${link}.lock"
+    fi
+  done
+}
+
+# Removes directory $1 once nothing is in it, and says when something is.
+remove_empty_dir() {
+  if [ ! -d "$1" ] || [ -L "$1" ]; then
+    return 0
+  fi
+  if [ -n "$(find "$1/" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
+    say "Left $1 in place: it holds more than nova-nix's profiles"
+  else
+    rmdir "$1" || die "could not remove $1"
+    say "Removed $1"
+  fi
+}
+
+# Removes the fetch cache and the profiles nova-nix keeps for this user once
+# the store is gone. Links into a store that is kept are not dead, and are the
+# roots that keep what is in it: the path of the store is there, or, on macOS,
+# a volume this installer has no record of was left and may hold a store that
+# is not mounted, which no path shows (store_kept). The links are the default
+# profile's, in the home directory and in the state directory, and each link in
+# the profiles directory, dot entries included since nova-nix stages a new link
+# under a dot name. That directory is not entered when it is itself a link.
+remove_user_state() {
+  if [ "${store_kept}" = yes ] || [ -e "${store}" ]; then
+    say "Left nova-nix's profiles and fetch cache in place: the store is kept"
+    return 0
+  fi
+  cache=$(cache_dir)
+  if [ -e "${cache}" ] || [ -L "${cache}" ]; then
+    rm -rf "${cache}" || die "could not remove ${cache}"
+    say "Removed ${cache}"
+  fi
+  state=$(state_dir)
+  if [ -z "${state}" ]; then
+    say "Left nova-nix's profiles in place: where it keeps them is not an absolute path"
+    return 0
+  fi
+  profiles=${state}/${profiles_dir}
+  set -- "${HOME}/${profile_link}" "${state}/${default_profile}"
+  if [ -d "${profiles}" ] && [ ! -L "${profiles}" ]; then
+    for profile_entry in "${profiles}"/* "${profiles}"/.[!.]* "${profiles}"/..?*; do
+      # A pattern that matches nothing stays as written, and is not a link.
+      if [ -L "${profile_entry}" ]; then set -- "$@" "${profile_entry}"; fi
+    done
+  fi
+  remove_links_into_store "$@"
+  remove_empty_dir "${profiles}"
+  remove_empty_dir "${state}"
 }
 
 # ---------------------------------------------------------------------------
@@ -1179,6 +1354,9 @@ uninstall_nova_nix() {
       fi
       ;;
   esac
+  if [ "${remove_store}" = yes ]; then
+    remove_user_state
+  fi
 }
 
 main() {
@@ -1195,6 +1373,9 @@ main() {
   from=
   mode=install
   remove_store=no
+  # Whether a store is left that no path shows: set by a macOS removal that
+  # leaves a volume it has no record of.
+  store_kept=no
   while [ "$#" -gt 0 ]; do
     case $1 in
       --version | --version=*)
