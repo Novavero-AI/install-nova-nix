@@ -1147,6 +1147,45 @@ jobs:
           $got = & (Join-Path $env:LOCALAPPDATA 'Programs\nova-nix\bin\nova-nix.exe') --version
           if ($got -cne "nova-nix $env:RELEASE") { throw "the install became $got" }
 
+      # The scratch folder an install unpacks in is removed on the way out,
+      # which Windows can refuse.  The refusal that stopped the install is
+      # still what is reported, with a warning that names the folder left
+      # behind.  The Programs folder of a LOCALAPPDATA of its own, so that
+      # nothing installed is touched, denies this user Delete and
+      # DeleteSubdirectoriesAndFiles on what is made in it, and not on itself.
+      # Each entry in the scratch folder is then refused its own Delete and
+      # its folder's delete-child right, so none can be removed.  The tampered
+      # archive of the step before is refused after the scratch folder is made.
+      - name: A scratch folder that cannot be removed does not hide the refusal
+        run: |
+          $installer = [scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))
+          $dir = Join-Path $env:RUNNER_TEMP 'tampered'
+          $local = Join-Path $env:RUNNER_TEMP 'undeletable'
+          $programs = Join-Path $local 'Programs'
+          [void](New-Item -ItemType Directory -Force -Path $programs)
+          $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $realLocal = $env:LOCALAPPDATA
+          $refusal = $null
+          $seen = [System.Collections.Generic.List[object]]::new()
+          try {
+            icacls $programs /deny "*${sid}:(OI)(CI)(IO)(DE,DC)" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'could not deny deleting what is made in Programs' }
+            $env:LOCALAPPDATA = $local
+            try { & $installer -From $dir 3>&1 | ForEach-Object { $seen.Add($_) } } catch { $refusal = $_.Exception.Message }
+            if ($null -eq $refusal) { throw 'installed a tampered archive' }
+            Write-Host "refused: $refusal"
+            if ($refusal -notlike '*nova-nix-windows-x64.zip does not match its checksum in SHA256SUMS*') { throw "refused for another reason: $refusal" }
+            $left = @(Get-ChildItem -LiteralPath $programs -Force -Filter '.nova-nix-*')
+            if ($left.Count -ne 1) { throw "the scratch folder was removed, so nothing stopped it: found $($left.Count) folders" }
+            $warned = @($seen | Where-Object { $_ -is [System.Management.Automation.WarningRecord] -and $_.Message.Contains("could not remove the scratch folder $($left[0].FullName);") })
+            if ($warned.Count -ne 1) { throw "no warning names $($left[0].FullName); the output was: $($seen -join ' | ')" }
+            Write-Host "warned: $($warned[0].Message)"
+          } finally {
+            $env:LOCALAPPDATA = $realLocal
+            icacls $programs /remove:d "*$sid" | Out-Null
+            Remove-Item -LiteralPath $local -Recurse -Force
+          }
+
       # A C:\nix left with an extra entry, as one made before the installer
       # would be, and an entry below it that another account can change:
       # install refuses before writing C:\nix's DACL, a rerun and -StoreOnly
@@ -1374,14 +1413,17 @@ jobs:
       # C:\nix as nova-nix leaves it when it makes C:\nix\store itself, with
       # the drive root's grant of modify to Authenticated Users inherited: a
       # store others could have written, which install, a rerun and
-      # -RemoveStore all refuse, changing nothing.
+      # -RemoveStore all refuse, changing nothing.  The refusal comes before
+      # the release is looked for, so a folder with no release in it is
+      # refused for the store, and no scratch folder is made to unpack one in.
       - name: A C:\nix carrying the drive root's permissions is refused on every run
         run: |
           $installer = [scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))
           [void](New-Item -ItemType Directory -Path 'C:\nix\store')
           icacls 'C:\nix'
           $before = (icacls 'C:\nix') -join "`n"
-          foreach ($arguments in @(@{ From = $env:RELEASE_DIR }, @{ From = $env:RELEASE_DIR }, @{ Uninstall = $true; RemoveStore = $true })) {
+          $noRelease = Join-Path $env:RUNNER_TEMP 'no-release'
+          foreach ($arguments in @(@{ From = $env:RELEASE_DIR }, @{ From = $env:RELEASE_DIR }, @{ From = $noRelease }, @{ Uninstall = $true; RemoveStore = $true })) {
             $refusal = $null
             try { & $installer @arguments } catch { $refusal = $_.Exception.Message }
             if ($null -eq $refusal) { throw "went ahead with $($arguments.Keys -join ', ') over a C:\nix others can change" }
@@ -1391,6 +1433,8 @@ jobs:
           }
           if (((icacls 'C:\nix') -join "`n") -ne $before) { throw "C:\nix's DACL was written before refusing" }
           if (-not (Test-Path -LiteralPath 'C:\nix\store')) { throw 'removed the store before refusing' }
+          $scratch = @(Get-ChildItem -LiteralPath (Join-Path $env:LOCALAPPDATA 'Programs') -Force -Filter '.nova-nix-*')
+          if ($scratch.Count -ne 0) { throw "refusing left a scratch folder: $($scratch.Name -join ', ')" }
           Remove-Item -LiteralPath 'C:\nix' -Recurse
 
   # Hosted runners run as an administrator, which the job above installs

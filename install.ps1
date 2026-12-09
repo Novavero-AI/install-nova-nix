@@ -900,18 +900,30 @@ function Test-StoreAcl {
     return $true
 }
 
-# The store is shown to be this user's before C:\nix's DACL is written, and
-# again after, so a refusal holds on every run.
+# Creates C:\nix where it is not there and writes its DACL where it is not the
+# protected one. Callers run Assert-ExistingStoreOwned first, which walks a
+# C:\nix that is already there, so it is walked here only where that walk no
+# longer vouches for it:
+#   - A C:\nix made now is walked once it exists. It is empty unless something
+#     else made it first, which the walk finds out.
+#   - One with the protected DACL is not walked again: only this user, SYSTEM
+#     and Administrators can have changed it since. Its owner is read again,
+#     so a C:\nix another account made since is still refused.
+#   - Any other is walked before its DACL is written, so a store that is not
+#     this user's is refused without being changed, and again after, so a
+#     refusal holds on every run.
 function Install-Store {
     Import-EntryNative
     if (-not [NovaNix.Entry]::Exists($NovaNixStoreRoot)) {
         Write-Step "Creating $NovaNixStoreRoot for the store, writable only by you, SYSTEM and Administrators"
         Initialize-StoreRoot
+        Assert-StoreOwned
     }
-    Assert-StoreOwned
     if (Test-StoreAcl) {
+        Assert-StoreDirectory $NovaNixStoreRoot
         return
     }
+    Assert-StoreOwned
     Write-Step "Making $NovaNixStoreRoot writable only by you, SYSTEM and Administrators"
     Protect-StoreRoot
     if (-not (Test-StoreAcl)) {
@@ -920,11 +932,12 @@ function Install-Store {
     Assert-StoreTree
 }
 
-# What -RemoveStore removes is C:\nix\store and then C:\nix once nothing
-# else is in it, so both must be shown to be this user's first: a link
-# would be removed while what it leads to is kept, and another account's
-# store is theirs.
-function Assert-StoreRemovable {
+# Shows C:\nix and everything in it to be this user's where it exists, and
+# changes nothing; where it does not exist there is nothing to refuse. What
+# -RemoveStore removes is C:\nix\store and then C:\nix once nothing else is in
+# it, so both must be shown to be this user's first: a link would be removed
+# while what it leads to is kept, and another account's store is theirs.
+function Assert-ExistingStoreOwned {
     Import-EntryNative
     if ([NovaNix.Entry]::Exists($NovaNixStoreRoot)) {
         Assert-StoreOwned
@@ -954,6 +967,9 @@ function Write-SymlinkWarning {
 
 function Install-NovaNix([string]$Version, [string]$From) {
     Assert-InstallRoot 'exists and does not hold a nova-nix install; move it away, then run this again'
+    # Before anything is downloaded or unpacked: a store that is refused needs
+    # no archive to be refused, and nothing is left to clean up.
+    Assert-ExistingStoreOwned
     $programs = Split-Path -Parent $NovaNixRoot
     [void](New-Item -ItemType Directory -Force -Path $programs)
     # Beside the install, so the unpacked archive moves into place by renaming.
@@ -990,8 +1006,16 @@ function Install-NovaNix([string]$Version, [string]$From) {
         Add-UserPath (Join-Path $NovaNixRoot 'bin')
         Add-UserPath $NovaNixProfileBin
     } finally {
+        # Windows can refuse to delete a file something still has open. That
+        # must neither replace the error that stopped the install nor fail an
+        # install that finished: what is left holds only what the install no
+        # longer needs.
         if (Test-Path -LiteralPath $scratch) {
-            Remove-Tree -Path $scratch
+            try {
+                Remove-Tree -Path $scratch
+            } catch {
+                Write-Warning "could not remove the scratch folder ${scratch}; it can be deleted by hand: $($_.Exception.Message)"
+            }
         }
     }
     Write-SymlinkWarning
@@ -1004,7 +1028,7 @@ function Install-NovaNix([string]$Version, [string]$From) {
 function Uninstall-NovaNix([switch]$RemoveStore) {
     Assert-InstallRoot 'does not hold a nova-nix install; leaving it in place'
     if ($RemoveStore) {
-        Assert-StoreRemovable
+        Assert-ExistingStoreOwned
     }
     Remove-UserPath -Directories @((Join-Path $NovaNixRoot 'bin'), $NovaNixProfileBin)
 
@@ -1086,6 +1110,7 @@ function Invoke-InstallerAction([string]$Version, [string]$From, [switch]$StoreO
     }
     # The store is all -StoreOnly sets up, so it needs no install folder.
     if ($StoreOnly) {
+        Assert-ExistingStoreOwned
         Install-Store
         Write-SymlinkWarning
         return
