@@ -78,7 +78,7 @@ other users nothing, and the installer accepts it.
 Where upstream Nix already manages `/nix/store`, the installer leaves it alone,
 and nova-nix needs a store of its own through `--store`.
 
-### Versions, upgrades and removal
+### Versions and upgrades
 
 Arguments go after the script block on Windows, or after `sh -s --`:
 
@@ -101,36 +101,55 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero
 Run the installer again to upgrade: it replaces the install with the release
 it names.
 
-On Windows the install is also listed for your account in Settings, under
-Apps, as Installed apps (Apps & features on Windows 10), and in Control Panel's
-Programs and Features. Removing it there is `-Uninstall` without
-`-RemoveStore`, so the store stays. It runs the `uninstall.ps1` the installer
-keeps in the install folder, a copy of the installer that made the install, so
-it needs no download. Run with no arguments, that script uninstalls, and it
-takes `-RemoveStore` but not `-Version`, `-From` or `-StoreOnly`. Windows
-PowerShell runs it with its execution policy bypassed for that run, which a
-Group Policy that restricts scripts overrides. A default Windows client blocks
-a script run by hand, so run it the same way:
+### Uninstall
+
+On Windows, remove nova-nix from Settings, Apps, Installed apps (Apps &
+features on Windows 10), or from Control Panel's Programs and Features. That
+removes nova-nix, its entry there and the `PATH` entries the installer added,
+and keeps the store in `C:\nix`, so installing again finds everything you
+built or downloaded.
+
+To remove the store as well, run the uninstaller the install keeps, with
+`-RemoveStore`:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\nova-nix\uninstall.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\nova-nix\uninstall.ps1" -RemoveStore
 ```
 
-`-Uninstall` removes the entry too, and installing again replaces it. A host
+If nova-nix is already gone from Installed apps, the installer removes the
+store it left:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1))) -Uninstall -RemoveStore
+```
+
+On Linux and macOS:
+
+```sh
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.sh | sh -s -- --uninstall --remove-store
+```
+
+Leave out the remove-store flag to keep the store. Removing the store also
+removes your profiles and the fetch cache; while the store stays, so do they.
+
+A `result` link that a build left in a folder leads into the store. On Windows
+remove it with `cmd /c rmdir result`: Windows PowerShell's `Remove-Item` offers
+to delete what the link leads to. Elsewhere, `rm result` removes the link
+alone.
+
+The store is removed only once the check above finds it yours, and never
+through a link. On macOS only the volume the installer's own records name is
+deleted, never one with the same name it has no record of. A profile is removed
+only where its links lead into this store, since upstream Nix keeps profiles in
+the same places; any other link is left, and named.
+
+`uninstall.ps1` is a copy of the installer that made the install, so it needs
+no download, and Windows PowerShell runs it with its execution policy bypassed
+for that run, which a Group Policy that restricts scripts overrides. A host
 that reads a script one statement at a time, such as `powershell -Command -`
 fed from standard input, installs nova-nix without `uninstall.ps1` and the
-entry, and says so; the installer's `-Uninstall` removes that install. Linux and
-macOS have no such list, and `install.sh` adds nothing like it.
-
-`--remove-store` removes the store only once the check above finds it yours,
-and refuses a store, or a directory holding it, that is a link. On macOS it
-deletes only the volume its own records name, never one it has no record of,
-such as one with the same name on another disk. A profile, its generations and
-its lock file are removed only where the profile's links lead into the store,
-since upstream Nix keeps its profiles in the same places; any other link is
-left, and named. The profiles and the fetch cache stay while a store is left in
-place, which on macOS includes a volume with the store's name that it has no
-record of in the system's own container, since that may hold one.
+Installed apps entry, and says so; the installer's uninstall flag removes that
+install.
 
 ## In GitHub Actions
 
