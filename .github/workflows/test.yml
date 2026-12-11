@@ -82,7 +82,8 @@ jobs:
           RELEASE: ${{ needs.version.outputs.release }}
         run: |
           set -euo pipefail
-          # Windows ends the line with CR LF, and bash takes off only the LF.
+          # On Windows nova-nix ends this line with CR LF, and bash takes off
+          # only the LF.
           got=$(nova-nix --version | tr -d '\r')
           [ "$got" = "nova-nix $RELEASE" ] || { echo "expected nova-nix $RELEASE, got $got" >&2; exit 1; }
           got=$(nova-nix eval --expr '1 + 2')
