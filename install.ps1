@@ -94,6 +94,10 @@ $NovaNixBuildersCreate = 0x1000A6
 $NovaNixPassingDown = [int][System.Security.AccessControl.AceFlags]'ObjectInherit, ContainerInherit, InheritOnly'
 $FileAttributeDirectory = 0x10
 $FileAttributeReparsePoint = 0x400
+# The machine type of an Arm processor, IMAGE_FILE_MACHINE_ARM64, and the first
+# build of Windows 11.
+$MachineArm64 = 0xAA64
+$Windows11Build = 22000
 
 # What nova-nix --version prints before the release.
 $NovaNixReportPrefix = 'nova-nix '
@@ -130,6 +134,55 @@ function Test-Release([string]$Value) {
 
 function Test-Link([System.IO.FileSystemInfo]$Item) {
     return [bool]($Item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
+}
+
+# ---------------------------------------------------------------------------
+# The machine
+# ---------------------------------------------------------------------------
+
+# The machine type of this machine's processor, as IsWow64Process2 gives it.
+# PROCESSOR_ARCHITECTURE and GetNativeSystemInfo tell a program that runs under
+# emulation of an x86 or x64 processor instead. A Windows without the function
+# is older than any 64-bit one on Arm, and has no type to give.
+function Get-NativeMachine {
+    if (-not ('NovaNix.Processor' -as [type])) {
+        Add-Type -Namespace NovaNix -Name Processor -MemberDefinition @'
+[DllImport("kernel32.dll")]
+private static extern IntPtr GetCurrentProcess();
+
+[DllImport("kernel32.dll", SetLastError = true)]
+private static extern bool IsWow64Process2(IntPtr process, out ushort emulated, out ushort native);
+
+public static int NativeMachine()
+{
+    ushort emulated;
+    ushort native;
+    if (!IsWow64Process2(GetCurrentProcess(), out emulated, out native))
+    {
+        throw new InvalidOperationException("Windows did not give this machine's processor: error " + Marshal.GetLastWin32Error());
+    }
+    return native;
+}
+'@
+    }
+    try {
+        return [NovaNix.Processor]::NativeMachine()
+    } catch [System.EntryPointNotFoundException] {
+        return $null
+    }
+}
+
+# The build of Windows this is, from the registry: [Environment]::OSVersion
+# gives a host whose manifest does not name Windows 10 the build of Windows 8.
+function Get-WindowsBuild {
+    return [int](Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name CurrentBuildNumber)
+}
+
+# The release is an x64 program, which Windows runs on Arm only from Windows 11.
+function Assert-ReleaseRunnable {
+    if ((Get-WindowsBuild) -lt $Windows11Build -and (Get-NativeMachine) -eq $MachineArm64) {
+        throw 'nova-nix publishes no archive for Windows 10 on Arm: the one for Windows is an x64 program, which Windows runs on Arm from Windows 11'
+    }
 }
 
 # ---------------------------------------------------------------------------
@@ -1689,6 +1742,10 @@ function Invoke-InstallerAction([string]$Version, [string]$From, [switch]$StoreO
     }
     if (-not [Environment]::Is64BitOperatingSystem) {
         throw 'nova-nix publishes no archive for 32-bit Windows'
+    }
+    # An uninstall runs nothing of the release's.
+    if (-not $Uninstall) {
+        Assert-ReleaseRunnable
     }
     # The store is all -StoreOnly sets up, so it needs no install folder.
     if ($StoreOnly) {

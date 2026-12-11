@@ -2180,7 +2180,90 @@ jobs:
           if ($scratch.Count -ne 0) { throw "refusing left a scratch folder: $($scratch.Name -join ', ')" }
           Remove-Item -LiteralPath 'C:\nix' -Recurse
 
-  # Hosted runners run as an administrator, which the job above installs
+  # Windows on Arm, which runs the x64 release under emulation from Windows 11.
+  # No runner has Windows 10 on Arm, so the steps that test it there answer
+  # for the machine what the installer asks of it.
+  install-ps1-arm:
+    name: install.ps1 on Arm (${{ matrix.shell }})
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    runs-on: windows-11-arm
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      RELEASE: ${{ needs.version.outputs.release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The installer less its last statement, which runs it.
+      - name: Take the installer's functions
+        run: |
+          $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path -LiteralPath install.ps1).Path, [ref]$null, [ref]$null)
+          $statements = @($ast.EndBlock.Statements | ForEach-Object { $_.Extent.Text })
+          $functions = Join-Path $env:RUNNER_TEMP 'functions.ps1'
+          Set-Content -LiteralPath $functions -Value $statements[0..($statements.Count - 2)]
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "FUNCTIONS=$functions"
+
+      # The second is an emulated program, which Windows tells of an x86
+      # processor unless it asks for the machine's own.
+      - name: The machine is Arm, to a program that runs on it and to one that is emulated
+        run: |
+          . $env:FUNCTIONS
+          $native = Get-NativeMachine
+          if ($native -ne 0xAA64) { throw "the machine type is $native" }
+          $x86 = Join-Path $env:SystemRoot 'SysWOW64\WindowsPowerShell\v1.0\powershell.exe'
+          $emulated = & $x86 -NoProfile -ExecutionPolicy Bypass -Command '[IntPtr]::Size; . $env:FUNCTIONS; Get-NativeMachine'
+          if ("$emulated" -ne "4 $(0xAA64)") { throw "an emulated program's pointer size and machine type are $emulated" }
+
+      - name: Only Arm before Windows 11 is refused
+        run: |
+          . $env:FUNCTIONS
+          $cases = @(
+            @{ Machine = 0xAA64; Build = 19045; Refused = $true },
+            @{ Machine = 0xAA64; Build = 21999; Refused = $true },
+            @{ Machine = 0xAA64; Build = 22000; Refused = $false },
+            @{ Machine = 0xAA64; Build = 26100; Refused = $false },
+            @{ Machine = 0x8664; Build = 19045; Refused = $false },
+            @{ Machine = 0x8664; Build = 26100; Refused = $false },
+            @{ Machine = $null; Build = 9600; Refused = $false }
+          )
+          foreach ($case in $cases) {
+            function Get-NativeMachine { return $case.Machine }
+            function Get-WindowsBuild { return $case.Build }
+            $refusal = $null
+            try { Assert-ReleaseRunnable } catch { $refusal = $_.Exception.Message }
+            Write-Host "machine $($case.Machine), build $($case.Build): $refusal"
+            if (($null -ne $refusal) -ne $case.Refused) { throw "machine $($case.Machine), build $($case.Build) was decided wrongly" }
+          }
+
+      # An uninstall runs nothing of the release's, so it goes ahead.
+      - name: Windows 10 on Arm is refused with nothing changed, and can uninstall
+        run: |
+          . $env:FUNCTIONS
+          function Get-WindowsBuild { return 19045 }
+          $path = [Environment]::GetEnvironmentVariable('Path', 'User')
+          foreach ($arguments in @{ StoreOnly = $true }, @{ Version = $env:RELEASE }) {
+            $refusal = $null
+            try { Invoke-NovaNixInstaller @arguments } catch { $refusal = $_.Exception.Message }
+            if ($refusal -notlike '*Windows 10 on Arm*') { throw "expected a refusal of Windows 10 on Arm, got: $refusal" }
+          }
+          if (Test-Path -LiteralPath 'C:\nix') { throw 'C:\nix was made before refusing' }
+          if (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'Programs\nova-nix')) { throw 'nova-nix was installed before refusing' }
+          if ([Environment]::GetEnvironmentVariable('Path', 'User') -cne $path) { throw 'the user Path changed before refusing' }
+          Invoke-NovaNixInstaller -Uninstall
+
+      - name: Windows 11 on Arm installs ${{ env.RELEASE }}
+        run: |
+          & ([scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))) -Version $env:VERSION
+          $got = & (Join-Path $env:LOCALAPPDATA 'Programs\nova-nix\bin\nova-nix.exe') --version
+          if ($got -cne "nova-nix $env:RELEASE") { throw "expected nova-nix $env:RELEASE, got $got" }
+
+  # Hosted runners run as an administrator, which the jobs above install
   # as. Here a standard user does, who must create C:\nix with its DACL and
   # write that DACL again with no privilege at all. A scheduled task is how
   # the runner starts a process as another user.
