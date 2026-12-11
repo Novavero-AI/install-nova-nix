@@ -240,15 +240,16 @@ or `install.ps1 -StoreOnly` on Windows.
 | Platform | Runner | Archive |
 | --- | --- | --- |
 | Windows x64 | `windows-latest` | `nova-nix-windows-x64.zip` |
+| Windows arm64 | `windows-11-arm` | `nova-nix-windows-x64.zip` |
 | macOS arm64 | `macos-latest` | `nova-nix-macos-arm64.tar.gz` |
 | Linux x64 | `ubuntu-latest` | `nova-nix-linux-x64.tar.gz` |
 
-nova-nix publishes one archive per platform, built on the runner image GitHub
-calls latest for it, so those three are all that exist. On any other platform
-the installers and the action fail with an error naming it, rather than with a
-404 from the download. The exception is Windows on Arm, where `install.ps1`
-installs the x64 archive, which Windows 11 runs under emulation; Windows 10 on
-Arm cannot run it.
+nova-nix publishes one archive each for Windows, macOS and Linux, built on the
+runner image GitHub calls latest for it, so those three are all that exist. On
+any platform not in the table the installers and the action fail with an error
+naming it, rather than with a 404 from the download. Windows on Arm takes the
+x64 archive, which Windows 11 runs under emulation; Windows 10 on Arm cannot
+run it.
 
 ## What it installs
 
@@ -260,7 +261,7 @@ The archive unpacks to a single directory holding `bin/`, `share/`, on Linux
   system DLLs. The Linux build loads glibc 2.38 or newer, libm, zlib and GMP
   dynamically, and the macOS build, which needs macOS 26 or newer, loads only
   libraries macOS ships, from `/usr/lib` and `/System/Library/Frameworks`.
-  This repository's tests run the executable on all three hosted runners.
+  This repository's tests run the executable on each of the hosted runners above.
 - `share/`: the bundled `<nix/*>` search path, resolved relative to the
   executable, which is what lets an installed nova-nix build rather than only
   evaluate.
