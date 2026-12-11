@@ -160,80 +160,11 @@ steps:
   - run: nova-nix eval --expr '1 + 2'
 ```
 
-The action puts nova-nix's `bin/` on `PATH`, with the default profile's
-`.nix-profile/bin` in the home ahead of it, as the installer does. It sets up
-[the store](#the-store) as the installer does on a machine, with the same
-checks, so a command needs `--store` only where upstream Nix manages
-`/nix/store`. On Linux and macOS that needs `sudo` without a password,
-as GitHub's hosted runners have, unless `/nix` is already yours.
-
-### Inputs
-
-| Name | Description | Required | Default |
-| --- | --- | --- | --- |
-| `version` | Version to install, with or without a leading `v` (for example `0.10.0.0`). `latest` installs the most recent release. | No | `latest` |
-
-### Outputs
-
-| Name | Description |
-| --- | --- |
-| `bin-dir` | Directory added to `PATH`, containing the `nova-nix` executable. |
-| `archive` | Name of the release asset that was installed. |
-
-### Pin a version
-
-```yaml
-- uses: Novavero-AI/install-nova-nix@v1
-  with:
-    version: 0.10.0.0
-```
-
-### Every platform
-
-```yaml
-jobs:
-  evaluate:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest, windows-11-arm]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: Novavero-AI/install-nova-nix@v1
-      - run: |
-          nova-nix eval --strict --expr 'builtins.map (x: x * x) [ 1 2 3 ]'
-        shell: bash
-```
-
-### Build a package
-
-The package recipes are [nova-pkgs](https://github.com/Novavero-AI/nova-pkgs).
-On Windows, nova-nix 0.14.0.0 and later find `<nova-pkgs>` on their default
-search path and substitute from cache.novavero.ai, so a build needs nothing
-checked out and no flag. The recipes target Windows, so the job runs on a
-Windows runner. The public cache holds the toolchain for the nova-pkgs commit
-`<nova-pkgs>` names, so the build downloads what it holds and builds only what
-it lacks.
-
-```yaml
-jobs:
-  build:
-    runs-on: windows-latest
-    steps:
-      - uses: Novavero-AI/install-nova-nix@v1
-      - run: nova-nix build '<nova-pkgs>' -A hello
-        shell: bash
-```
-
-### How it works
-
-A composite action: the steps run directly in your job, on your runner, with no
-Node bundle to build or audit. It resolves the platform, downloads the matching
-archive and the release's `SHA256SUMS`, verifies the archive against it,
-unpacks it under `RUNNER_TEMP`, and appends `bin/` to `GITHUB_PATH`, then the
-profile's `bin/`, which a later line puts ahead on `PATH`. Then it
-sets up the store with the installer at the same ref, `install.sh --store-only`,
-or `install.ps1 -StoreOnly` on Windows.
+The action installs a release on a runner, checks it against the release's
+checksums, puts nova-nix on `PATH` and sets up the store, with the same checks
+as on a machine. [Install nova-nix in GitHub Actions](https://github.com/Novavero-AI/install-nova-nix/blob/main/docs/guides/github-actions.md)
+covers its runners, inputs and outputs, pinning a version and building a
+package.
 
 ## Platform support
 
@@ -280,5 +211,5 @@ reproducible install.
 
 ## License
 
-[Apache-2.0](LICENSE). Copyright 2026 Novavero AI Inc. and contributors; see
-[NOTICE](NOTICE).
+[Apache-2.0](https://github.com/Novavero-AI/install-nova-nix/blob/main/LICENSE). Copyright 2026 Novavero AI Inc. and contributors; see
+[NOTICE](https://github.com/Novavero-AI/install-nova-nix/blob/main/NOTICE).

@@ -19,8 +19,8 @@ permissions:
   contents: read
 
 # The package set the Windows builds take GNU Hello from: nova-pkgs' main,
-# as the README's example names it, downloaded through nova-nix's search
-# path, so nothing is checked out for it.
+# downloaded through nova-nix's search path, so nothing is checked out for
+# it.
 env:
   NOVA_PKGS: https://github.com/Novavero-AI/nova-pkgs/archive/main.tar.gz
 
