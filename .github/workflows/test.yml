@@ -64,7 +64,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest, windows-11-arm]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -78,8 +78,13 @@ jobs:
       # executable inside the action would prove nothing about the export.
       - name: nova-nix is on PATH and evaluates
         shell: bash
+        env:
+          RELEASE: ${{ needs.version.outputs.release }}
         run: |
           set -euo pipefail
+          # Windows ends the line with CR LF, and bash takes off only the LF.
+          got=$(nova-nix --version | tr -d '\r')
+          [ "$got" = "nova-nix $RELEASE" ] || { echo "expected nova-nix $RELEASE, got $got" >&2; exit 1; }
           got=$(nova-nix eval --expr '1 + 2')
           [ "$got" = 3 ] || { echo "expected 3, got $got" >&2; exit 1; }
 

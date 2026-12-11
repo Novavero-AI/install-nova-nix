@@ -61,11 +61,13 @@ runs:
         esac
 
         # The release builds one archive per platform on the runner image
-        # GitHub calls latest for it, so exactly these three exist.  Naming
-        # the gap is the point: an unsupported runner otherwise fails on a
-        # 404 from the asset URL, which reads as a broken release.
+        # GitHub calls latest for it, so exactly these three exist.  Windows
+        # on Arm runs the x64 one under its emulation.  Naming the gap is the
+        # point: an unsupported runner otherwise fails on a 404 from the
+        # asset URL, which reads as a broken release.
         case "${platform}-${arch}" in
           linux-x64|macos-arm64|windows-x64) ;;
+          windows-arm64) arch=x64 ;;
           *)
             echo "::error::nova-nix publishes no archive for ${platform}-${arch}"
             exit 1
