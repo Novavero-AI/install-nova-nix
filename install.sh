@@ -30,12 +30,14 @@ usage_status=2
 root_uid=0
 
 # What nova-nix keeps for this user besides the store: the default profile's
-# link in the home directory, the profiles under its state directory, and the
-# fetches it recorded under the user cache directory.
+# link in the home directory, the profiles under its state directory, the
+# fetches it recorded under the user cache directory, and the downloads it
+# recorded under the directory upstream Nix keeps its caches in.
 profile_link=.nix-profile
 profiles_dir=profiles
 default_profile=profile
 cache_dir_name=nova-nix
+download_dir_name=nova-nix-fetcher-v1
 # The most links followed along one chain before it is taken for a loop and
 # left. A chain nova-nix makes is three links long, so this is well clear of it.
 max_link_hops=40
@@ -120,7 +122,7 @@ Usage: install.sh [--version VERSION | --from DIR]
   --store-only       set up /nix for the store, and install nothing
   --uninstall        remove nova-nix and the PATH lines this script added
   --remove-store     with --uninstall, also remove /nix/store and its setup, and
-                     the profiles and fetch cache nova-nix keeps for this user
+                     the profiles and caches nova-nix keeps for this user
   -h, --help         show this help
 
 Run it again to upgrade: the install is replaced by the release it names.
@@ -1131,38 +1133,52 @@ remove_store_macos() {
 # ---------------------------------------------------------------------------
 #
 # Besides the store, nova-nix keeps its profiles in a state directory and the
-# fetches it recorded in a cache directory, in the places upstream Nix uses, so
-# a real Nix install can hold the same places. --remove-store removes the cache
-# directory and each profile link and generation that leads into the store,
-# which are dead once it is gone. A link that leads anywhere else is left, and
-# named.
+# fetches and downloads it recorded in cache directories, in the places
+# upstream Nix uses, so a real Nix install can hold the same places.
+# --remove-store removes what it recorded and each profile link and generation
+# that leads into the store, which are dead once it is gone. A link that leads
+# anywhere else is left, and named.
 
-# Prints the directory nova-nix keeps this user's profiles in, as it finds it:
-# NIX_STATE_HOME, else XDG_STATE_HOME/nix, else ~/.local/state/nix, a variable
-# taken as it is set, an empty one included. Prints nothing when that variable
-# is not an absolute path, which names no one place. Trailing slashes are cut,
-# since a path that ends in one names what a link there leads to, and not the
-# link, to a test for a link and to rmdir alike.
-state_dir() {
-  if [ -n "${NIX_STATE_HOME+set}" ]; then
-    state_base=${NIX_STATE_HOME}
-    state_nested=
-  elif [ -n "${XDG_STATE_HOME+set}" ]; then
-    state_base=${XDG_STATE_HOME}
-    state_nested=/nix
+# Prints a directory nova-nix finds as upstream Nix does: the value $2 of a
+# NIX_ variable, else nix in the value $4 of an XDG_ one, else nix in $5 in the
+# home directory. $1 and $3 are empty when their variable is not set, and a
+# variable is taken as it is set, an empty one included. Prints nothing when
+# that variable is not an absolute path, which names no one place. Trailing
+# slashes are cut, since a path that ends in one names what a link there leads
+# to, and not the link, to a test for a link and to rmdir alike.
+nix_dir() {
+  if [ -n "$1" ]; then
+    nix_base=$2
+    nix_nested=
+  elif [ -n "$3" ]; then
+    nix_base=$4
+    nix_nested=/nix
   else
-    state_base=${HOME}
-    state_nested=/.local/state/nix
+    nix_base=${HOME}
+    nix_nested=/$5/nix
   fi
-  case ${state_base} in
+  case ${nix_base} in
     /*) ;;
     *) return 0 ;;
   esac
-  while [ "${state_base}" != "${state_base%/}" ]; do
-    state_base=${state_base%/}
+  while [ "${nix_base}" != "${nix_base%/}" ]; do
+    nix_base=${nix_base%/}
   done
-  state_path=${state_base}${state_nested}
-  printf '%s\n' "${state_path:-/}"
+  nix_path=${nix_base}${nix_nested}
+  printf '%s\n' "${nix_path:-/}"
+}
+
+# Prints the directory nova-nix keeps this user's profiles in: NIX_STATE_HOME,
+# else XDG_STATE_HOME/nix, else ~/.local/state/nix.
+state_dir() {
+  nix_dir "${NIX_STATE_HOME+set}" "${NIX_STATE_HOME:-}" "${XDG_STATE_HOME+set}" "${XDG_STATE_HOME:-}" .local/state
+}
+
+# Prints the directory upstream Nix keeps its caches in, which holds the
+# downloads nova-nix recorded: NIX_CACHE_HOME, else XDG_CACHE_HOME/nix, else
+# ~/.cache/nix.
+nix_cache_dir() {
+  nix_dir "${NIX_CACHE_HOME+set}" "${NIX_CACHE_HOME:-}" "${XDG_CACHE_HOME+set}" "${XDG_CACHE_HOME:-}" .cache
 }
 
 # Prints the directory nova-nix keeps its recorded fetches in: nova-nix in the
@@ -1239,21 +1255,43 @@ remove_links_into_store() {
   done
 }
 
+# Removes the cache $1, when it is there. One that is a link is removed as the
+# link, and what it leads to is left.
+remove_cache() {
+  if [ -e "$1" ] || [ -L "$1" ]; then
+    rm -rf "$1" || die "could not remove $1"
+    say "Removed $1"
+  fi
+}
+
+# Removes each of the directories $@ once nothing is in it, each once and after
+# the directories inside it, which have longer paths.
+remove_empty_dirs() {
+  [ "$#" -gt 0 ] || return 0
+  tab=$(printf '\t')
+  ordered=$(for dir in "$@"; do printf '%s\t%s\n' "${#dir}" "${dir}"; done | sort -u -t "${tab}" -k1,1nr -k2 | cut -f2-)
+  while IFS= read -r dir; do
+    remove_empty_dir "${dir}"
+  done <<EOF
+${ordered}
+EOF
+}
+
 # Removes directory $1 once nothing is in it, and says when something is.
 remove_empty_dir() {
   if [ ! -d "$1" ] || [ -L "$1" ]; then
     return 0
   fi
   if [ -n "$(find "$1/" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
-    say "Left $1 in place: it holds more than nova-nix's profiles"
+    say "Left $1 in place: it holds more than nova-nix keeps there"
   else
     rmdir "$1" || die "could not remove $1"
     say "Removed $1"
   fi
 }
 
-# Removes the fetch cache and the profiles nova-nix keeps for this user once
-# the store is gone. Links into a store that is kept are not dead, and are the
+# Removes the caches and the profiles nova-nix keeps for this user once the
+# store is gone. Links into a store that is kept are not dead, and are the
 # roots that keep what is in it: the path of the store is there, or, on macOS,
 # a volume this installer has no record of was left and may hold a store that
 # is not mounted, which no path shows (store_kept). The links are the default
@@ -1262,30 +1300,33 @@ remove_empty_dir() {
 # under a dot name. That directory is not entered when it is itself a link.
 remove_user_state() {
   if [ "${store_kept}" = yes ] || [ -e "${store}" ]; then
-    say "Left nova-nix's profiles and fetch cache in place: the store is kept"
+    say "Left nova-nix's profiles and caches in place: the store is kept"
     return 0
   fi
-  cache=$(cache_dir)
-  if [ -e "${cache}" ] || [ -L "${cache}" ]; then
-    rm -rf "${cache}" || die "could not remove ${cache}"
-    say "Removed ${cache}"
+  remove_cache "$(cache_dir)"
+  nix_cache=$(nix_cache_dir)
+  if [ -z "${nix_cache}" ]; then
+    say "Left the downloads nova-nix recorded in place: where it keeps them is not an absolute path"
+  else
+    remove_cache "${nix_cache}/${download_dir_name}"
   fi
   state=$(state_dir)
   if [ -z "${state}" ]; then
     say "Left nova-nix's profiles in place: where it keeps them is not an absolute path"
-    return 0
+    set --
+  else
+    profiles=${state}/${profiles_dir}
+    set -- "${HOME}/${profile_link}" "${state}/${default_profile}"
+    if [ -d "${profiles}" ] && [ ! -L "${profiles}" ]; then
+      for profile_entry in "${profiles}"/* "${profiles}"/.[!.]* "${profiles}"/..?*; do
+        # A pattern that matches nothing stays as written, and is not a link.
+        if [ -L "${profile_entry}" ]; then set -- "$@" "${profile_entry}"; fi
+      done
+    fi
+    remove_links_into_store "$@"
+    set -- "${profiles}" "${state}"
   fi
-  profiles=${state}/${profiles_dir}
-  set -- "${HOME}/${profile_link}" "${state}/${default_profile}"
-  if [ -d "${profiles}" ] && [ ! -L "${profiles}" ]; then
-    for profile_entry in "${profiles}"/* "${profiles}"/.[!.]* "${profiles}"/..?*; do
-      # A pattern that matches nothing stays as written, and is not a link.
-      if [ -L "${profile_entry}" ]; then set -- "$@" "${profile_entry}"; fi
-    done
-  fi
-  remove_links_into_store "$@"
-  remove_empty_dir "${profiles}"
-  remove_empty_dir "${state}"
+  remove_empty_dirs ${nix_cache:+"${nix_cache}"} "$@"
 }
 
 # ---------------------------------------------------------------------------
