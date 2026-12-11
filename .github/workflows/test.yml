@@ -724,12 +724,13 @@ jobs:
       # default profile's links, a profile whose generation is in the store and
       # one whose generation is outside it, a link of each kind staged under a
       # dot name as nova-nix stages a new one, their lock files, a recorded
-      # fetch and a nix.conf. The places are the defaults.
-      - name: Make the profiles, the fetch cache and a nix.conf nova-nix keeps
+      # fetch, a recorded download and a nix.conf. Beside the download is a
+      # cache as upstream Nix keeps one. The places are the defaults.
+      - name: Make the profiles, the caches and a nix.conf nova-nix keeps
         run: |
           set -euo pipefail
           profiles="${HOME}/.local/state/nix/profiles"
-          mkdir -p "${profiles}" "${HOME}/.cache/nova-nix/fetch" "${HOME}/.config/nix" "${RUNNER_TEMP}/elsewhere"
+          mkdir -p "${profiles}" "${HOME}/.cache/nova-nix/fetch" "${HOME}/.cache/nix/nova-nix-fetcher-v1" "${HOME}/.config/nix" "${RUNNER_TEMP}/elsewhere"
           ln -s "${out}" "${profiles}/profile-1-link"
           ln -s profile-1-link "${profiles}/profile"
           ln -s "${profiles}/profile" "${HOME}/.nix-profile"
@@ -739,6 +740,8 @@ jobs:
           ln -s "${RUNNER_TEMP}/elsewhere" "${profiles}/.9_other"
           touch "${profiles}/profile.lock" "${profiles}/other.lock"
           echo recorded > "${HOME}/.cache/nova-nix/fetch/key"
+          echo recorded > "${HOME}/.cache/nix/nova-nix-fetcher-v1/key"
+          echo upstream > "${HOME}/.cache/nix/fetcher-cache-v4.sqlite"
           echo '# mine' > "${HOME}/.config/nix/nix.conf"
 
       - name: Uninstall, keeping the store
@@ -749,7 +752,7 @@ jobs:
           [ -x "${out}/bin/hello" ] || { echo "the store went with it" >&2; exit 1; }
 
       # The profiles are of use while the store is there, so they stay.
-      - name: The profiles and the fetch cache stay with the store
+      - name: The profiles and the caches stay with the store
         run: |
           set -euo pipefail
           profiles="${HOME}/.local/state/nix/profiles"
@@ -757,7 +760,8 @@ jobs:
             "${profiles}/.9_staged-link" "${profiles}/.9_other" "${HOME}/.nix-profile"; do
             [ -L "${link}" ] || { echo "${link} went with the uninstall" >&2; exit 1; }
           done
-          for file in "${profiles}/profile.lock" "${profiles}/other.lock" "${HOME}/.cache/nova-nix/fetch/key" "${HOME}/.config/nix/nix.conf"; do
+          for file in "${profiles}/profile.lock" "${profiles}/other.lock" "${HOME}/.cache/nova-nix/fetch/key" \
+            "${HOME}/.cache/nix/nova-nix-fetcher-v1/key" "${HOME}/.cache/nix/fetcher-cache-v4.sqlite" "${HOME}/.config/nix/nix.conf"; do
             [ -f "${file}" ] || { echo "${file} went with the uninstall" >&2; exit 1; }
           done
 
@@ -803,7 +807,7 @@ jobs:
       - name: Uninstall the store too
         run: |
           set -euo pipefail
-          env -u NIX_STATE_HOME -u XDG_STATE_HOME -u XDG_CACHE_HOME sh install.sh --uninstall --remove-store 2>&1 | tee "${RUNNER_TEMP}/removal.log"
+          env -u NIX_STATE_HOME -u XDG_STATE_HOME -u NIX_CACHE_HOME -u XDG_CACHE_HOME sh install.sh --uninstall --remove-store 2>&1 | tee "${RUNNER_TEMP}/removal.log"
           case ${RUNNER_OS} in
             Linux)
               [ ! -e /nix ] || { echo "/nix is still there" >&2; exit 1; }
@@ -817,15 +821,16 @@ jobs:
               ;;
           esac
 
-      # The links that lead into the store, their lock files and the fetch
-      # cache go with it. The profile that leads outside the store, what it
-      # leads to and the nix.conf stay, and the output names the links left.
-      - name: The profiles and the fetch cache went with the store, and what leads elsewhere stayed
+      # The links that lead into the store, their lock files and the caches
+      # nova-nix keeps go with it. The profile that leads outside the store,
+      # what it leads to, upstream Nix's cache and the nix.conf stay, and the
+      # output names the links left.
+      - name: The profiles and the caches went with the store, and what leads elsewhere stayed
         run: |
           set -euo pipefail
           profiles="${HOME}/.local/state/nix/profiles"
           for gone in "${profiles}/profile" "${profiles}/profile-1-link" "${profiles}/.9_staged-link" "${profiles}/profile.lock" \
-            "${HOME}/.nix-profile" "${HOME}/.cache/nova-nix"; do
+            "${HOME}/.nix-profile" "${HOME}/.cache/nova-nix" "${HOME}/.cache/nix/nova-nix-fetcher-v1"; do
             if [ -e "${gone}" ] || [ -L "${gone}" ]; then echo "${gone} is still there" >&2; exit 1; fi
           done
           for kept in "${profiles}/other" "${profiles}/other-1-link" "${profiles}/.9_other"; do
@@ -833,27 +838,31 @@ jobs:
             grep -qF "Left ${kept} in place: it is not a link into /nix/store" "${RUNNER_TEMP}/removal.log" \
               || { echo "the output does not name ${kept} as left" >&2; exit 1; }
           done
-          for kept in "${profiles}/other.lock" "${HOME}/.config/nix/nix.conf" "${RUNNER_TEMP}/elsewhere"; do
+          for kept in "${profiles}/other.lock" "${HOME}/.cache/nix/fetcher-cache-v4.sqlite" "${HOME}/.config/nix/nix.conf" "${RUNNER_TEMP}/elsewhere"; do
             [ -e "${kept}" ] || { echo "${kept} went with the store" >&2; exit 1; }
           done
 
-      # Once nothing else is in them the profile directories go too. The run
-      # is a second removal of a store that is already gone, which takes what
-      # an earlier one left: the links lead into a path nothing holds.
-      - name: Once nothing else is in them, the profile directories go too
+      # Once nothing else is in them the profile and cache directories go too.
+      # The run is a second removal of a store that is already gone, which
+      # takes what an earlier one left: the links lead into a path nothing
+      # holds.
+      - name: Once nothing else is in them, the profile and cache directories go too
         run: |
           set -euo pipefail
           profiles="${HOME}/.local/state/nix/profiles"
-          rm "${profiles}/other" "${profiles}/other-1-link" "${profiles}/.9_other" "${profiles}/other.lock"
-          env -u NIX_STATE_HOME -u XDG_STATE_HOME -u XDG_CACHE_HOME sh install.sh --uninstall --remove-store
+          rm "${profiles}/other" "${profiles}/other-1-link" "${profiles}/.9_other" "${profiles}/other.lock" "${HOME}/.cache/nix/fetcher-cache-v4.sqlite"
+          env -u NIX_STATE_HOME -u XDG_STATE_HOME -u NIX_CACHE_HOME -u XDG_CACHE_HOME sh install.sh --uninstall --remove-store
           [ ! -e "${HOME}/.local/state/nix" ] || { echo "${HOME}/.local/state/nix is still there" >&2; exit 1; }
           [ -d "${HOME}/.local/state" ] || { echo "the XDG state directory went with it" >&2; exit 1; }
+          [ ! -e "${HOME}/.cache/nix" ] || { echo "${HOME}/.cache/nix is still there" >&2; exit 1; }
+          [ -d "${HOME}/.cache" ] || { echo "the XDG cache directory went with it" >&2; exit 1; }
           rm -r "${HOME}/.config/nix"
 
-      # NIX_STATE_HOME, else XDG_STATE_HOME, says where the profiles are, and
-      # XDG_CACHE_HOME, when it is an absolute path, where the fetch cache is:
-      # what the variables name is removed and the default places are not.
-      - name: NIX_STATE_HOME, XDG_STATE_HOME and XDG_CACHE_HOME move what is removed
+      # NIX_STATE_HOME, else XDG_STATE_HOME, says where the profiles are,
+      # NIX_CACHE_HOME, else XDG_CACHE_HOME, where the recorded downloads are,
+      # and XDG_CACHE_HOME, when it is an absolute path, where the fetch cache
+      # is: what the variables name is removed and the default places are not.
+      - name: NIX_STATE_HOME, XDG_STATE_HOME, NIX_CACHE_HOME and XDG_CACHE_HOME move what is removed
         run: |
           set -euo pipefail
           gone=/nix/store/00000000000000000000000000000000-profile
@@ -863,19 +872,28 @@ jobs:
             ln -s "${gone}" "${places}/${state}/profiles/profile-1-link"
             ln -s profile-1-link "${places}/${state}/profiles/profile"
           done
-          mkdir -p "${places}/cache/nova-nix" "${HOME}/.cache/nova-nix"
-          env NIX_STATE_HOME="${places}/named" XDG_STATE_HOME="${places}/xdg" XDG_CACHE_HOME="${places}/cache" \
+          mkdir -p "${places}/cache/nova-nix" "${HOME}/.cache/nova-nix" \
+            "${places}/named-cache/nova-nix-fetcher-v1" "${places}/cache/nix/nova-nix-fetcher-v1" "${HOME}/.cache/nix/nova-nix-fetcher-v1"
+          env NIX_STATE_HOME="${places}/named" XDG_STATE_HOME="${places}/xdg" NIX_CACHE_HOME="${places}/named-cache" XDG_CACHE_HOME="${places}/cache" \
             sh install.sh --uninstall --remove-store
-          for removed in "${places}/named" "${places}/cache/nova-nix"; do
+          for removed in "${places}/named" "${places}/cache/nova-nix" "${places}/named-cache"; do
             [ ! -e "${removed}" ] || { echo "${removed} is still there" >&2; exit 1; }
           done
+          [ -d "${places}/cache/nix/nova-nix-fetcher-v1" ] || { echo "XDG_CACHE_HOME's downloads went although NIX_CACHE_HOME was set" >&2; exit 1; }
           [ -L "${places}/xdg/nix/profiles/profile" ] || { echo "XDG_STATE_HOME's profiles went although NIX_STATE_HOME was set" >&2; exit 1; }
           [ -d "${HOME}/.cache/nova-nix" ] || { echo "${HOME}/.cache/nova-nix went although XDG_CACHE_HOME was set" >&2; exit 1; }
-          env -u NIX_STATE_HOME XDG_STATE_HOME="${places}/xdg" XDG_CACHE_HOME=relative/cache \
-            sh install.sh --uninstall --remove-store
+          env -u NIX_STATE_HOME -u NIX_CACHE_HOME XDG_STATE_HOME="${places}/xdg" XDG_CACHE_HOME=relative/cache \
+            sh install.sh --uninstall --remove-store 2>&1 | tee "${RUNNER_TEMP}/relative.log"
           [ ! -e "${places}/xdg/nix" ] || { echo "${places}/xdg/nix is still there" >&2; exit 1; }
           [ -d "${places}/xdg" ] || { echo "XDG_STATE_HOME itself went with it" >&2; exit 1; }
           [ ! -e "${HOME}/.cache/nova-nix" ] || { echo "a relative XDG_CACHE_HOME was used" >&2; exit 1; }
+          grep -qF "Left the downloads nova-nix recorded in place: where it keeps them is not an absolute path" "${RUNNER_TEMP}/relative.log" \
+            || { echo "the output does not say the downloads were left" >&2; exit 1; }
+          env -u NIX_STATE_HOME -u XDG_STATE_HOME -u NIX_CACHE_HOME XDG_CACHE_HOME="${places}/cache" \
+            sh install.sh --uninstall --remove-store
+          [ ! -e "${places}/cache/nix" ] || { echo "${places}/cache/nix is still there" >&2; exit 1; }
+          [ -d "${places}/cache" ] || { echo "XDG_CACHE_HOME itself went with it" >&2; exit 1; }
+          [ -d "${HOME}/.cache/nix/nova-nix-fetcher-v1" ] || { echo "the default downloads went although XDG_CACHE_HOME was set" >&2; exit 1; }
 
       # A cache that is a link is removed as the link: what it leads to, and a
       # file in that, stay.
@@ -886,7 +904,7 @@ jobs:
           mkdir -p "${target}" "${HOME}/.cache"
           echo kept > "${target}/kept.txt"
           ln -s "${target}" "${HOME}/.cache/nova-nix"
-          env -u NIX_STATE_HOME -u XDG_STATE_HOME -u XDG_CACHE_HOME sh install.sh --uninstall --remove-store
+          env -u NIX_STATE_HOME -u XDG_STATE_HOME -u NIX_CACHE_HOME -u XDG_CACHE_HOME sh install.sh --uninstall --remove-store
           if [ -e "${HOME}/.cache/nova-nix" ] || [ -L "${HOME}/.cache/nova-nix" ]; then echo "the link to the cache is still there" >&2; exit 1; fi
           [ "$(cat "${target}/kept.txt")" = kept ] || { echo "what the cache led to went with it" >&2; exit 1; }
 
@@ -897,7 +915,7 @@ jobs:
           set -euo pipefail
           mkdir -p "${HOME}/.nix-profile"
           echo mine > "${HOME}/.nix-profile/mine.txt"
-          env -u NIX_STATE_HOME -u XDG_STATE_HOME -u XDG_CACHE_HOME sh install.sh --uninstall --remove-store 2>&1 | tee "${RUNNER_TEMP}/real.log"
+          env -u NIX_STATE_HOME -u XDG_STATE_HOME -u NIX_CACHE_HOME -u XDG_CACHE_HOME sh install.sh --uninstall --remove-store 2>&1 | tee "${RUNNER_TEMP}/real.log"
           grep -qF "Left ${HOME}/.nix-profile in place: it is not a link into /nix/store" "${RUNNER_TEMP}/real.log" \
             || { echo "the output does not name ${HOME}/.nix-profile as left" >&2; exit 1; }
           [ "$(cat "${HOME}/.nix-profile/mine.txt")" = mine ] || { echo "the directory's contents went" >&2; exit 1; }
@@ -930,17 +948,19 @@ jobs:
           sudo chown "$(id -un)" /nix
           echo not-a-directory > /nix/store
           state="${RUNNER_TEMP}/kept-state"
-          mkdir -p "${state}/profiles" "${HOME}/.cache/nova-nix"
+          mkdir -p "${state}/profiles" "${HOME}/.cache/nova-nix" "${HOME}/.cache/nix/nova-nix-fetcher-v1"
           ln -s /nix/store/00000000000000000000000000000000-profile "${state}/profiles/profile-1-link"
-          env -u XDG_STATE_HOME -u XDG_CACHE_HOME NIX_STATE_HOME="${state}" sh install.sh --uninstall --remove-store 2>&1 | tee "${RUNNER_TEMP}/kept.log"
-          grep -qF "Left nova-nix's profiles and fetch cache in place: the store is kept" "${RUNNER_TEMP}/kept.log" \
+          env -u XDG_STATE_HOME -u NIX_CACHE_HOME -u XDG_CACHE_HOME NIX_STATE_HOME="${state}" sh install.sh --uninstall --remove-store 2>&1 | tee "${RUNNER_TEMP}/kept.log"
+          grep -qF "Left nova-nix's profiles and caches in place: the store is kept" "${RUNNER_TEMP}/kept.log" \
             || { echo "the output does not say the profiles were kept" >&2; exit 1; }
           [ -L "${state}/profiles/profile-1-link" ] || { echo "a profile went with a store that was left" >&2; exit 1; }
           [ -d "${HOME}/.cache/nova-nix" ] || { echo "the fetch cache went with a store that was left" >&2; exit 1; }
+          [ -d "${HOME}/.cache/nix/nova-nix-fetcher-v1" ] || { echo "the downloads went with a store that was left" >&2; exit 1; }
           sudo rm -r /nix
-          env -u XDG_STATE_HOME -u XDG_CACHE_HOME NIX_STATE_HOME="${state}" sh install.sh --uninstall --remove-store
+          env -u XDG_STATE_HOME -u NIX_CACHE_HOME -u XDG_CACHE_HOME NIX_STATE_HOME="${state}" sh install.sh --uninstall --remove-store
           [ ! -e "${state}" ] || { echo "${state} is still there once no store was left" >&2; exit 1; }
           [ ! -e "${HOME}/.cache/nova-nix" ] || { echo "the fetch cache is still there once no store was left" >&2; exit 1; }
+          [ ! -e "${HOME}/.cache/nix" ] || { echo "the downloads are still there once no store was left" >&2; exit 1; }
 
       # A volume named like the store's that the installer has no record of
       # is left in place, and may hold a store that is not mounted, which no
@@ -957,20 +977,22 @@ jobs:
           trap 'sudo diskutil apfs deleteVolume "${device}" > /dev/null 2>&1 || :' EXIT
           [ ! -e /nix/store ] || { echo "/nix/store is there" >&2; exit 1; }
           state="${RUNNER_TEMP}/kept-state"
-          mkdir -p "${state}/profiles" "${HOME}/.cache/nova-nix"
+          mkdir -p "${state}/profiles" "${HOME}/.cache/nova-nix" "${HOME}/.cache/nix/nova-nix-fetcher-v1"
           ln -s /nix/store/00000000000000000000000000000000-profile "${state}/profiles/profile-1-link"
-          env -u XDG_STATE_HOME -u XDG_CACHE_HOME NIX_STATE_HOME="${state}" sh install.sh --uninstall --remove-store 2>&1 | tee "${RUNNER_TEMP}/kept.log"
+          env -u XDG_STATE_HOME -u NIX_CACHE_HOME -u XDG_CACHE_HOME NIX_STATE_HOME="${state}" sh install.sh --uninstall --remove-store 2>&1 | tee "${RUNNER_TEMP}/kept.log"
           grep -qF 'has no record from this installer, so it is left in place' "${RUNNER_TEMP}/kept.log" \
             || { echo "the output does not say the volume was left" >&2; exit 1; }
-          grep -qF "Left nova-nix's profiles and fetch cache in place: the store is kept" "${RUNNER_TEMP}/kept.log" \
+          grep -qF "Left nova-nix's profiles and caches in place: the store is kept" "${RUNNER_TEMP}/kept.log" \
             || { echo "the output does not say the profiles were kept" >&2; exit 1; }
           [ -L "${state}/profiles/profile-1-link" ] || { echo "a profile went with a volume that was left" >&2; exit 1; }
           [ -d "${HOME}/.cache/nova-nix" ] || { echo "the fetch cache went with a volume that was left" >&2; exit 1; }
+          [ -d "${HOME}/.cache/nix/nova-nix-fetcher-v1" ] || { echo "the downloads went with a volume that was left" >&2; exit 1; }
           sudo diskutil apfs deleteVolume "${device}"
           trap - EXIT
-          env -u XDG_STATE_HOME -u XDG_CACHE_HOME NIX_STATE_HOME="${state}" sh install.sh --uninstall --remove-store
+          env -u XDG_STATE_HOME -u NIX_CACHE_HOME -u XDG_CACHE_HOME NIX_STATE_HOME="${state}" sh install.sh --uninstall --remove-store
           [ ! -e "${state}" ] || { echo "${state} is still there once no volume was left" >&2; exit 1; }
           [ ! -e "${HOME}/.cache/nova-nix" ] || { echo "the fetch cache is still there once no volume was left" >&2; exit 1; }
+          [ ! -e "${HOME}/.cache/nix" ] || { echo "the downloads are still there once no volume was left" >&2; exit 1; }
 
       - name: A ~/.nova-nix that is not an install is left alone
         run: |
@@ -1618,10 +1640,11 @@ jobs:
       # What nova-nix keeps for the user, made by hand as a profile switch and
       # a fetch leave it, so the release under test need not make it: the
       # default profile's links, a profile whose generation is in the store and
-      # one whose generation is outside it, their lock files and a recorded
-      # fetch. mklink makes directory links with the target as given, relative
+      # one whose generation is outside it, their lock files, a recorded fetch
+      # and a recorded download, beside which is a cache as upstream Nix keeps
+      # one. mklink makes directory links with the target as given, relative
       # or not, as nova-nix does. The places are the defaults.
-      - name: Make the profiles and the fetch cache nova-nix keeps
+      - name: Make the profiles and the caches nova-nix keeps
         shell: pwsh
         run: |
           function New-DirectoryLink([string]$Link, [string]$Target) {
@@ -1630,7 +1653,8 @@ jobs:
           }
           $profiles = Join-Path $env:LOCALAPPDATA 'nix\state\profiles'
           $elsewhere = Join-Path $env:RUNNER_TEMP 'elsewhere'
-          [void](New-Item -ItemType Directory -Force -Path $profiles, $elsewhere, (Join-Path $env:LOCALAPPDATA 'nova-nix\fetch'))
+          $downloads = Join-Path $env:LOCALAPPDATA 'nix\cache\nova-nix-fetcher-v1'
+          [void](New-Item -ItemType Directory -Force -Path $profiles, $elsewhere, $downloads, (Join-Path $env:LOCALAPPDATA 'nova-nix\fetch'))
           New-DirectoryLink (Join-Path $profiles 'profile-1-link') $env:out
           New-DirectoryLink (Join-Path $profiles 'profile') 'profile-1-link'
           New-DirectoryLink (Join-Path $env:USERPROFILE '.nix-profile') (Join-Path $profiles 'profile')
@@ -1638,6 +1662,8 @@ jobs:
           New-DirectoryLink (Join-Path $profiles 'other') 'other-1-link'
           foreach ($lock in 'profile.lock', 'other.lock') { [void](New-Item -ItemType File -Force -Path (Join-Path $profiles $lock)) }
           Set-Content -LiteralPath (Join-Path $env:LOCALAPPDATA 'nova-nix\fetch\key') -Value 'recorded'
+          Set-Content -LiteralPath (Join-Path $downloads 'key') -Value 'recorded'
+          Set-Content -LiteralPath (Join-Path $env:LOCALAPPDATA 'nix\cache\fetcher-cache-v4.sqlite') -Value 'upstream'
 
       - name: Uninstall, keeping the store
         run: |
@@ -1657,7 +1683,7 @@ jobs:
       # The profiles are of use while the store is there, so they stay. An
       # entry is looked for by listing its folder, since a link that leads
       # nowhere is no path for Test-Path.
-      - name: The profiles and the fetch cache stay with the store
+      - name: The profiles and the caches stay with the store
         shell: pwsh
         run: |
           function Test-Entry([string]$Path) {
@@ -1666,6 +1692,7 @@ jobs:
           $profiles = Join-Path $env:LOCALAPPDATA 'nix\state\profiles'
           $kept = @('profile', 'profile-1-link', 'profile.lock', 'other', 'other-1-link', 'other.lock') | ForEach-Object { Join-Path $profiles $_ }
           $kept += (Join-Path $env:USERPROFILE '.nix-profile'), (Join-Path $env:LOCALAPPDATA 'nova-nix\fetch\key')
+          $kept += @('nova-nix-fetcher-v1\key', 'fetcher-cache-v4.sqlite') | ForEach-Object { Join-Path $env:LOCALAPPDATA "nix\cache\$_" }
           foreach ($path in $kept) {
             if (-not (Test-Entry $path)) { throw "$path went with the uninstall" }
           }
@@ -1955,10 +1982,10 @@ jobs:
           $kept = Join-Path $env:RUNNER_TEMP 'outside\kept.txt'
           if (-not (Test-Path -LiteralPath $kept)) { Write-Error 'removing the store followed a junction out of it'; exit 1 }
 
-      # The links that lead into the store, their lock files and the fetch
-      # cache go with it. The profile that leads outside the store, and what
-      # it leads to, stay.
-      - name: The profiles and the fetch cache went with the store, and what leads elsewhere stayed
+      # The links that lead into the store, their lock files and the caches
+      # nova-nix keeps go with it. The profile that leads outside the store,
+      # what it leads to and upstream Nix's cache stay.
+      - name: The profiles and the caches went with the store, and what leads elsewhere stayed
         shell: pwsh
         run: |
           function Test-Entry([string]$Path) {
@@ -1966,7 +1993,7 @@ jobs:
           }
           $profiles = Join-Path $env:LOCALAPPDATA 'nix\state\profiles'
           $gone = @('profile', 'profile-1-link', 'profile.lock') | ForEach-Object { Join-Path $profiles $_ }
-          $gone += (Join-Path $env:USERPROFILE '.nix-profile'), (Join-Path $env:LOCALAPPDATA 'nova-nix')
+          $gone += (Join-Path $env:USERPROFILE '.nix-profile'), (Join-Path $env:LOCALAPPDATA 'nova-nix'), (Join-Path $env:LOCALAPPDATA 'nix\cache\nova-nix-fetcher-v1')
           foreach ($path in $gone) {
             if (Test-Entry $path) { throw "$path is still there" }
           }
@@ -1974,6 +2001,7 @@ jobs:
             if (-not (Test-Entry (Join-Path $profiles $name))) { throw "$name went with the store" }
           }
           if (-not (Test-Path -LiteralPath (Join-Path $env:RUNNER_TEMP 'elsewhere'))) { throw 'what a profile led to went with it' }
+          if (-not (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'nix\cache\fetcher-cache-v4.sqlite'))) { throw "upstream Nix's cache went with the store" }
 
       # The run is a second removal of a store that is already gone: nothing
       # changes, and the links left are named in the output.
@@ -1989,9 +2017,9 @@ jobs:
             if (-not (Test-Path -LiteralPath $path)) { throw "$path went with the second removal" }
           }
 
-      # Once nothing else is in them the profile folders go too, up to the nix
-      # folder nova-nix makes with its state folder.
-      - name: Once nothing else is in them, the profile folders go too
+      # Once nothing else is in them the profile and cache folders go too, up
+      # to the nix folder nova-nix makes them in.
+      - name: Once nothing else is in them, the profile and cache folders go too
         run: |
           $nix = Join-Path $env:LOCALAPPDATA 'nix'
           $profiles = Join-Path $nix 'state\profiles'
@@ -1999,17 +2027,19 @@ jobs:
             cmd /c rmdir "$(Join-Path $profiles $name)"
             if ($LASTEXITCODE -ne 0) { throw "could not remove the link $name" }
           }
-          Remove-Item -LiteralPath (Join-Path $profiles 'other.lock')
+          Remove-Item -LiteralPath (Join-Path $profiles 'other.lock'), (Join-Path $nix 'cache\fetcher-cache-v4.sqlite')
           & ([scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))) -Uninstall -RemoveStore
           if (Test-Path -LiteralPath $nix) { throw "$nix is still there" }
 
-      # NIX_STATE_HOME says where the profiles are, and XDG_CACHE_HOME, when it
-      # is an absolute path, where the fetch cache is: what the variables name
-      # is removed and the default places are not. The store is already gone, so
-      # the links lead into a path nothing holds.
-      - name: NIX_STATE_HOME and XDG_CACHE_HOME move what is removed
+      # NIX_STATE_HOME says where the profiles are, NIX_CACHE_HOME where the
+      # recorded downloads are, and XDG_CACHE_HOME, when it is an absolute path,
+      # where the fetch cache is: what the variables name is removed and the
+      # default places are not. The store is already gone, so the links lead
+      # into a path nothing holds.
+      - name: NIX_STATE_HOME, NIX_CACHE_HOME and XDG_CACHE_HOME move what is removed
         env:
           NIX_STATE_HOME: ${{ runner.temp }}\named-state
+          NIX_CACHE_HOME: ${{ runner.temp }}\named-nix-cache
           XDG_CACHE_HOME: ${{ runner.temp }}\named-cache
         run: |
           function New-DirectoryLink([string]$Link, [string]$Target) {
@@ -2023,12 +2053,15 @@ jobs:
             New-DirectoryLink (Join-Path $profiles 'profile-1-link') $gone
           }
           [void](New-Item -ItemType Directory -Force -Path (Join-Path $env:XDG_CACHE_HOME 'nova-nix'), (Join-Path $env:LOCALAPPDATA 'nova-nix'))
+          $downloads = Join-Path $env:LOCALAPPDATA 'nix\cache\nova-nix-fetcher-v1'
+          [void](New-Item -ItemType Directory -Force -Path (Join-Path $env:NIX_CACHE_HOME 'nova-nix-fetcher-v1'), $downloads)
           & ([scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))) -Uninstall -RemoveStore
-          foreach ($path in $env:NIX_STATE_HOME, (Join-Path $env:XDG_CACHE_HOME 'nova-nix')) {
+          foreach ($path in $env:NIX_STATE_HOME, $env:NIX_CACHE_HOME, (Join-Path $env:XDG_CACHE_HOME 'nova-nix')) {
             if (Test-Path -LiteralPath $path) { throw "$path is still there" }
           }
           if (@([System.IO.Directory]::GetFileSystemEntries($default, 'profile-1-link')).Count -ne 1) { throw 'the default profiles went although NIX_STATE_HOME was set' }
           if (-not (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'nova-nix'))) { throw 'the default fetch cache went although XDG_CACHE_HOME was set' }
+          if (-not (Test-Path -LiteralPath $downloads)) { throw 'the default downloads went although NIX_CACHE_HOME was set' }
           cmd /c rmdir "$(Join-Path $default 'profile-1-link')"
           Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'nix'), (Join-Path $env:LOCALAPPDATA 'nova-nix') -Recurse
 
@@ -2087,13 +2120,14 @@ jobs:
       - name: A state or cache folder on a UNC path is left, and named
         env:
           NIX_STATE_HOME: \\nova-nix-test-host\share\state
+          NIX_CACHE_HOME: \\nova-nix-test-host\share\nix-cache
           XDG_CACHE_HOME: \\nova-nix-test-host\share\cache
         run: |
           $default = Join-Path $env:LOCALAPPDATA 'nova-nix'
           [void](New-Item -ItemType Directory -Force -Path $default)
           $log = (& ([scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))) -Uninstall -RemoveStore 6>&1 | ForEach-Object { [string]$_ }) -join "`n"
           Write-Host $log
-          foreach ($left in "Left nova-nix's fetch cache in place: where it keeps it is not a path on a drive", "Left nova-nix's profiles in place: where it keeps them is not a path on a drive") {
+          foreach ($left in "Left nova-nix's fetch cache in place: where it keeps it is not a path on a drive", 'Left the downloads nova-nix recorded in place: where it keeps them is not a path on a drive', "Left nova-nix's profiles in place: where it keeps them is not a path on a drive") {
             if (-not $log.Contains($left)) { throw "the output does not say: $left" }
           }
           if (-not (Test-Path -LiteralPath $default)) { throw 'the default fetch cache went in place of the one named' }

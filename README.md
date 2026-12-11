@@ -96,7 +96,7 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero
 | `--from DIR` | `-From DIR` | Installs the archive in `DIR`, checked against `DIR`'s `SHA256SUMS`, rather than downloading it. |
 | `--store-only` | `-StoreOnly` | Sets up the store and installs nothing. |
 | `--uninstall` | `-Uninstall` | Removes nova-nix and the `PATH` entries the installer added, and on Windows its entry in Installed apps. The store stays. |
-| `--remove-store` | `-RemoveStore` | With uninstall, removes the store and what the installer set up for it, and the profiles and fetch cache nova-nix keeps for this user. |
+| `--remove-store` | `-RemoveStore` | With uninstall, removes the store and what the installer set up for it, and the profiles and caches nova-nix keeps for this user. |
 
 Run the installer again to upgrade: it replaces the install with the release
 it names.
@@ -130,7 +130,8 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero
 ```
 
 Leave out the remove-store flag to keep the store. Removing the store also
-removes your profiles and the fetch cache; while the store stays, so do they.
+removes your profiles and what nova-nix recorded of its fetches and downloads;
+while the store stays, so do they.
 
 A `result` link that a build left in a folder leads into the store. On Windows
 remove it with `cmd /c rmdir result`: Windows PowerShell's `Remove-Item` offers
