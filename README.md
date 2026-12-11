@@ -206,11 +206,13 @@ jobs:
 
 ### Build a package
 
-The package recipes are [nova-pkgs](https://github.com/Novavero-AI/nova-pkgs),
-which nova-nix downloads from the URL on its search path, so a build needs
-nothing checked out. The recipes target Windows, so the job runs on a Windows
-runner. The public cache holds the closure nova-pkgs' main branch last built,
-so naming it downloads what it holds and builds only what it lacks.
+The package recipes are [nova-pkgs](https://github.com/Novavero-AI/nova-pkgs).
+On Windows, nova-nix 0.14.0.0 and later find `<nova-pkgs>` on their default
+search path and substitute from cache.novavero.ai, so a build needs nothing
+checked out and no flag. The recipes target Windows, so the job runs on a
+Windows runner. The public cache holds the toolchain for the nova-pkgs commit
+`<nova-pkgs>` names, so the build downloads what it holds and builds only what
+it lacks.
 
 ```yaml
 jobs:
@@ -218,12 +220,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: Novavero-AI/install-nova-nix@v1
-      - run: >-
-          nova-nix build
-          --nix-path nova-pkgs=https://github.com/Novavero-AI/nova-pkgs/archive/main.tar.gz
-          '<nova-pkgs>' -A hello
-          --substituter https://cache.novavero.ai
-          --trusted-key cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ=
+      - run: nova-nix build '<nova-pkgs>' -A hello
         shell: bash
 ```
 
