@@ -49,16 +49,18 @@ pool_dir=${system_state}/userpool
 daemon_dirs='var var/nix var/nix/daemon-socket var/nix/userpool'
 # The file in /nix that records that this installer made /nix root's, for the
 # daemon, and how far it got: converting while an install has taken /nix and is
-# not done, and installed once its daemon ran and settled. It stays until /nix is
-# given back or removed, so that a run that stops anywhere between is found by
-# it, and a /nix that is root's for another reason is not taken for this
-# installer's. A program under /nix is this installer's to put back only when
-# the record says installed.
+# not done, installed once its daemon ran and settled, and removing once an
+# uninstall has begun taking it apart. It stays until /nix is given back or
+# removed, so that a run that stops anywhere between is found by it, and a /nix
+# that is root's for another reason is not taken for this installer's. A program
+# under /nix is this installer's to put back only when the record says
+# installed.
 daemon_record_name=.nova-nix-daemon
 daemon_record=${nix_root}/${daemon_record_name}
 daemon_record_note="/nix is root's for the nova-nix daemon; install.sh --uninstall --daemon gives it back"
 state_converting=converting
 state_installed=installed
+state_removing=removing
 daemon_unit_name=nova-nix-daemon.service
 daemon_unit=/etc/systemd/system/${daemon_unit_name}
 # How long a start waits for the daemon to answer, how often it looks, and how
@@ -171,6 +173,7 @@ chmod=/bin/chmod
 mv=/bin/mv
 rm=/bin/rm
 cp=/bin/cp
+cmp=/usr/bin/cmp
 ed=/bin/ed
 tar=/usr/bin/tar
 stat=/usr/bin/stat
@@ -201,11 +204,12 @@ up its store alone.
 
 Usage: install.sh [--daemon] [--version VERSION | --from DIR]
        install.sh --store-only
-       install.sh --uninstall [--remove-store]
+       install.sh --uninstall [--daemon] [--remove-store]
 
   --daemon           install for every user of this machine: make the build
                      users, give the store to nova-nix's daemon, and start the
-                     daemon now and at boot
+                     daemon now and at boot; with --uninstall, remove that
+                     install
   --version VERSION  install this release (for example 0.10.0.0), not the latest
   --from DIR         install the archive in DIR, checked against DIR/SHA256SUMS
   --store-only       set up /nix for the store, and install nothing
@@ -487,6 +491,9 @@ cleanup() {
   fi
   if [ -n "${watchdog_pid}" ]; then
     kill "${watchdog_pid}" 2>/dev/null || :
+  fi
+  if [ -n "${edit_tmp}" ]; then
+    as_root "${rm}" -f "${edit_tmp}" || warn "could not remove ${edit_tmp}"
   fi
   if [ -n "${made_uuid}" ] && ! fstab_records "${made_uuid}"; then
     discard_made_volume
@@ -902,18 +909,41 @@ append_line_as_root() {
   } | as_root "${tee}" -a "$1" >/dev/null || die "could not add '$2' to $1"
 }
 
+# Removes every line equal to $2 from root's file $1, keeping the rest of it as
+# it is, a last line without a newline apart, and its owner and mode. The lines
+# kept are written to a copy of the file made beside it, which is renamed over
+# it once the copy is checked, so a write cut short leaves the file as it was.
+# The copy is in the file's own directory, which only root can change, and not
+# in one a user can put a link in. A link is refused, as is a file that
+# is not there.
+drop_line_as_root() {
+  if [ -L "$1" ] || [ ! -f "$1" ]; then
+    die "$1 is not a file, or is a link; leaving it in place"
+  fi
+  # The x after the lines keeps the newlines at their end through the command
+  # substitution, which strips them.
+  kept=$(grep -vxF -e "$2" "$1" || [ "$?" -eq 1 ] || exit 2; printf x) || die "could not read $1"
+  kept=${kept%x}
+  edit_tmp=$(as_root "${mktemp}" "${1%/*}/.${1##*/}.nova-nix.XXXXXX") || die "could not create a file beside $1"
+  if ! { as_root "${cp}" -p "$1" "${edit_tmp}" \
+    && printf '%s' "${kept}" | as_root "${tee}" "${edit_tmp}" >/dev/null \
+    && printf '%s' "${kept}" | as_root "${cmp}" -s - "${edit_tmp}" \
+    && as_root "${mv}" -f "${edit_tmp}" "$1"; }; then
+    as_root "${rm}" -f "${edit_tmp}" || :
+    edit_tmp=
+    die "could not rewrite $1; it is as it was"
+  fi
+  edit_tmp=
+}
+
 # Removes the line from a root-owned file, and the file once nothing else is
-# left in it. The lines kept are written to a new file beside it, renamed
-# over it once complete, so a write cut short leaves the file as it was.
+# left in it.
 remove_line_as_root() {
   if ! { [ -f "$1" ] && grep -qxF -e "$2" "$1"; }; then
     return 0
   fi
-  kept=$(grep -vxF -e "$2" "$1") || [ "$?" -eq 1 ] || die "could not read $1"
-  if [ -n "${kept}" ]; then
-    printf '%s\n' "${kept}" | as_root "${tee}" "$1.nova-nix-new" >/dev/null || die "could not rewrite $1"
-    as_root "${mv}" "$1.nova-nix-new" "$1" || die "could not rewrite $1; its other lines are in $1.nova-nix-new"
-  else
+  drop_line_as_root "$1" "$2"
+  if [ ! -s "$1" ]; then
     as_root "${rm}" "$1" || die "could not remove $1"
   fi
 }
@@ -1533,21 +1563,35 @@ tool_path() {
   return 1
 }
 
-# Sets the paths of the tools that make accounts, run the service and check the
-# archive root unpacks, or dies naming those this machine lacks. setfacl and
-# getfacl are empty when the machine has none, which check_acl_tools says matters
-# only when part of /nix could carry an entry this user put there.
+# Sets the paths of the tools that make and remove accounts, run the service and
+# check the archive root unpacks, or dies naming those this machine lacks.
+# setfacl and getfacl are empty when the machine has none, which check_acl_tools
+# says matters only when part of /nix could carry an entry this user put there.
 find_linux_tools() {
   missing=
   groupadd=$(tool_path groupadd) || missing="${missing} groupadd"
   useradd=$(tool_path useradd) || missing="${missing} useradd"
   usermod=$(tool_path usermod) || missing="${missing} usermod"
+  userdel=$(tool_path userdel) || missing="${missing} userdel"
+  groupdel=$(tool_path groupdel) || missing="${missing} groupdel"
   systemctl=$(tool_path systemctl) || missing="${missing} systemctl"
   sha256sum=$(tool_path sha256sum) || missing="${missing} sha256sum"
   setfacl=$(tool_path setfacl) || setfacl=
   getfacl=$(tool_path getfacl) || getfacl=
   command -v getent >/dev/null 2>&1 || missing="${missing} getent"
   [ -z "${missing}" ] || die "the install needs${missing}, which this machine does not have"
+}
+
+# Dies unless the tools that make and remove the accounts and run the service
+# are here.
+check_daemon_tools() {
+  case ${os} in
+    linux) find_linux_tools ;;
+    macos)
+      [ -x "${dscl}" ] && [ -x "${dseditgroup}" ] \
+        || die "the install needs ${dscl} and ${dseditgroup}, which this machine does not have"
+      ;;
+  esac
 }
 
 # Dies unless this machine can run the daemon.
@@ -1557,15 +1601,12 @@ check_daemon_platform() {
       if [ ! -d /run/systemd/system ]; then
         die "the daemon runs as a systemd service, and this machine was not booted with systemd"
       fi
-      find_linux_tools
+      check_daemon_tools
       if [ -r /sys/fs/selinux/enforce ] && [ "$(cat /sys/fs/selinux/enforce)" = 1 ]; then
         die "SELinux is enforcing on this machine, and the install writes no policy for the daemon; set it to permissive, or install nova-nix for one user"
       fi
       ;;
-    macos)
-      [ -x "${dscl}" ] && [ -x "${dseditgroup}" ] \
-        || die "the install needs ${dscl} and ${dseditgroup}, which this machine does not have"
-      ;;
+    macos) check_daemon_tools ;;
   esac
 }
 
@@ -2117,6 +2158,15 @@ note_acl_scan() {
   fi
 }
 
+# Dies when directory $1, which is root's, is not this installer's to take over,
+# as nix_is_ours says, unless this user is root, whose own directory it is. $2 and
+# $3 are those of nix_is_ours, and root_shown names the directory.
+check_nix_adopted() {
+  if [ "$(id -u)" != "${root_uid}" ] && ! nix_is_ours "$1" "$2" "$3"; then
+    die "${root_shown} belongs to uid ${root_uid} and holds more than an empty directory, and this installer has no record of it, so it is not taken over; leaving it in place"
+  fi
+}
+
 # Dies unless the store in directory $1 can be the daemon's, and sets convert=yes
 # when the store is not recorded as the daemon's, so that what is in it is given
 # to root and cleared of ACL entries again, and user_owned=yes when this user
@@ -2132,8 +2182,8 @@ check_daemon_store() {
   recorded_state=$(record_state_in "$1")
   if [ "${owner}" != "${root_uid}" ]; then
     user_owned=yes
-  elif [ "$(id -u)" != "${root_uid}" ] && ! nix_is_ours "$1" "${2:-}" "${3:-}"; then
-    die "${root_shown} belongs to uid ${root_uid} and holds more than an empty directory, and this installer has no record of it, so it is not taken over; leaving it in place"
+  else
+    check_nix_adopted "$1" "${2:-}" "${3:-}"
   fi
   if [ -L "$1/store" ]; then
     die "${store_shown} is a symbolic link; leaving it in place"
@@ -2946,13 +2996,17 @@ roll_back_program() {
   fi
 }
 
-# Stops the service, so it does not run at boot, and removes its definition. On
-# macOS it waits for launchd to unload the service, which follows bootout, as
-# stop_service does.
+# Stops the service, so it does not run at boot, and removes its definition. A
+# service that crashed is cleared from systemd's list of failed units, where it
+# would stay once its definition is gone. On macOS it waits for launchd to unload
+# the service, which follows bootout, as stop_service does.
 remove_service() {
   case ${os} in
     linux)
-      as_root "${systemctl}" disable --now "${daemon_unit_name}" || return 1
+      if [ -f "${service_file}" ]; then
+        as_root "${systemctl}" disable --now "${daemon_unit_name}" || return 1
+        clear_service_failure || return 1
+      fi
       as_root "${rm}" -f "${service_file}" || return 1
       as_root "${systemctl}" daemon-reload || return 1
       ;;
@@ -3035,6 +3089,50 @@ leave_startup_file() {
   printf '%s\n' "$2" "$3" >&2
 }
 
+# Prints each startup file that takes the lines on this machine, a kind and the
+# file to a line: "sh" for a file the system owns, which holds more than these
+# lines, "sh-own" for a file of this installer's in a directory of startup
+# files, and "fish-own" for its fish file, which holds only these lines.
+system_startup_files() {
+  for rc in ${shared_rc_files}; do
+    if [ -f "${rc}" ]; then
+      printf 'sh %s\n' "${rc}"
+    fi
+  done
+  if [ -d "${own_rc_dir}" ]; then
+    printf 'sh-own %s\n' "${own_rc_file}"
+  fi
+  for prefix in ${fish_prefixes}; do
+    if [ -d "${prefix}" ]; then
+      printf 'fish-own %s/conf.d/nova-nix.fish\n' "${prefix}"
+    fi
+  done
+}
+
+# Sets startup_daemon_line and startup_profile_line to the two lines a startup
+# file of kind $1 takes.
+set_startup_lines() {
+  case $1 in
+    fish-own)
+      startup_daemon_line=${daemon_fish_line}
+      startup_profile_line=${profile_fish_line}
+      ;;
+    *)
+      startup_daemon_line=${daemon_path_line}
+      startup_profile_line=${profile_path_line}
+      ;;
+  esac
+}
+
+# Whether root may write the startup file $2 of kind $1. A fish file's conf.d
+# directory is made first when the prefix it goes in is root's alone.
+startup_file_ready() {
+  if [ "$1" = fish-own ]; then
+    make_fish_dir "${2%/*}" || return 1
+  fi
+  root_alone_file "$2"
+}
+
 # Adds line $2 to root's file $1, which $3 names the use of, unless it is there.
 add_system_line() {
   if [ -f "$1" ] && grep -qxF -e "$2" "$1"; then
@@ -3069,33 +3167,18 @@ add_system_lines() {
   case ${os} in
     macos) add_paths_file ;;
   esac
-  for rc in ${shared_rc_files}; do
-    [ -f "${rc}" ] || continue
-    if root_alone_file "${rc}"; then
-      add_system_line "${rc}" "${daemon_path_line}" nova-nix
-      add_system_line "${rc}" "${profile_path_line}" "nova-nix's profile"
+  while read -r kind file; do
+    [ -n "${file}" ] || continue
+    set_startup_lines "${kind}"
+    if startup_file_ready "${kind}" "${file}"; then
+      add_system_line "${file}" "${startup_daemon_line}" nova-nix
+      add_system_line "${file}" "${startup_profile_line}" "nova-nix's profile"
     else
-      leave_startup_file "${rc}" "${daemon_path_line}" "${profile_path_line}"
+      leave_startup_file "${file}" "${startup_daemon_line}" "${startup_profile_line}"
     fi
-  done
-  if [ -d "${own_rc_dir}" ]; then
-    if root_alone_file "${own_rc_file}"; then
-      add_system_line "${own_rc_file}" "${daemon_path_line}" nova-nix
-      add_system_line "${own_rc_file}" "${profile_path_line}" "nova-nix's profile"
-    else
-      leave_startup_file "${own_rc_file}" "${daemon_path_line}" "${profile_path_line}"
-    fi
-  fi
-  for prefix in ${fish_prefixes}; do
-    [ -d "${prefix}" ] || continue
-    fish_file=${prefix}/conf.d/nova-nix.fish
-    if make_fish_dir "${prefix}/conf.d" && root_alone_file "${fish_file}"; then
-      add_system_line "${fish_file}" "${daemon_fish_line}" nova-nix
-      add_system_line "${fish_file}" "${profile_fish_line}" "nova-nix's profile"
-    else
-      leave_startup_file "${fish_file}" "${daemon_fish_line}" "${profile_fish_line}"
-    fi
-  done
+  done <<EOF
+$(system_startup_files)
+EOF
 }
 
 # ---------------------------------------------------------------------------
@@ -3138,6 +3221,343 @@ install_daemon() {
   add_system_lines
   say "${reported} is installed for every user, in ${daemon_root}, and its daemon serves ${store}."
   say "Open a new shell to use it, or run: export PATH=\"${HOME}/${profile_bin}:${daemon_bin}:\${PATH}\""
+}
+
+# ---------------------------------------------------------------------------
+# Removing the install for every user
+# ---------------------------------------------------------------------------
+#
+# What the install made is removed, and the store is handed back to the user
+# who runs this, who may then install nova-nix for one user, or removed with
+# --remove-store. Every step can be made again, so a run that stops partway is
+# finished by running it again. An account, a startup file line or a
+# directory that this installer did not make is left, and named.
+
+# Whether this machine holds anything an install for every user makes: its
+# service, program or record, what an install that stopped partway left, a build
+# user it made or the group of build users with no one in it, or a line it added
+# to a startup file.
+daemon_traces() {
+  if daemon_present; then
+    return 0
+  fi
+  for leftover in "${daemon_root}".new.* "${daemon_root}".previous.*; do
+    if [ -e "${leftover}" ]; then
+      return 0
+    fi
+  done
+  number=1
+  while [ "${number}" -le "${build_user_count}" ]; do
+    read_account "$(build_user_name "${number}")"
+    if [ -n "${account_name}" ] && account_is_ours "${number}"; then
+      return 0
+    fi
+    number=$((number + 1))
+  done
+  read_group "${build_group}"
+  if [ -n "${group_name}" ] && [ "${group_gid}" = "${build_gid}" ] && [ -z "${group_members}" ]; then
+    return 0
+  fi
+  if [ "${os}" = macos ] && [ -f "${paths_file}" ]; then
+    return 0
+  fi
+  while read -r kind file; do
+    if [ -n "${file}" ] && [ -f "${file}" ] && root_alone_file "${file}" \
+      && { grep -qxF -e "${daemon_path_line}" "${file}" || grep -qxF -e "${daemon_fish_line}" "${file}"; }; then
+      return 0
+    fi
+  done <<EOT
+$(system_startup_files)
+EOT
+  return 1
+}
+
+# Removes every line equal to $2 from root's file $1, which $3 names the use of.
+remove_system_line() {
+  if ! { [ -f "$1" ] && grep -qxF -e "$2" "$1"; }; then
+    return 0
+  fi
+  drop_line_as_root "$1" "$2"
+  say "Removed $3 from PATH in $1"
+}
+
+# Removes the lines the install added to the startup files, and the files it made
+# once nothing else is in them. A file root does not write is left as it is.
+remove_system_lines() {
+  while read -r kind file; do
+    [ -n "${file}" ] || continue
+    set_startup_lines "${kind}"
+    if ! root_alone_file "${file}"; then
+      if [ -f "${file}" ] && grep -qxF -e "${startup_daemon_line}" "${file}"; then
+        warn "root does not write ${file}: it is a link, or an account other than root can change a directory on the way to it; the lines nova-nix added to it are left"
+      fi
+      continue
+    fi
+    remove_system_line "${file}" "${startup_daemon_line}" nova-nix
+    remove_system_line "${file}" "${startup_profile_line}" "nova-nix's profile"
+    case ${kind} in
+      *-own)
+        if [ -f "${file}" ] && [ ! -s "${file}" ]; then
+          as_root "${rm}" "${file}" || die "could not remove the empty ${file}"
+        fi
+        ;;
+    esac
+  done <<EOT
+$(system_startup_files)
+EOT
+  if [ "${os}" = macos ] && [ -f "${paths_file}" ]; then
+    if ! root_alone_file "${paths_file}"; then
+      warn "root does not write ${paths_file}: it is a link, or an account other than root can change a directory on the way to it; it is left in place"
+    elif [ "$(cat "${paths_file}")" = "${daemon_bin}" ]; then
+      as_root "${rm}" "${paths_file}" || die "could not remove ${paths_file}"
+      say "Removed nova-nix from PATH in ${paths_file}"
+    else
+      warn "${paths_file} holds more than this installer wrote; left in place"
+    fi
+  fi
+}
+
+delete_build_user() {
+  case ${os} in
+    linux) as_root "${userdel}" "$1" || die "could not remove the user $1" ;;
+    macos) as_root "${dscl}" . -delete "/Users/$1" || die "could not remove the user $1" ;;
+  esac
+}
+
+delete_build_group() {
+  case ${os} in
+    linux) as_root "${groupdel}" "${build_group}" || die "could not remove the group ${build_group}" ;;
+    macos) as_root "${dseditgroup}" -o delete "${build_group}" || die "could not remove the group ${build_group}" ;;
+  esac
+}
+
+# Removes the build users this installer made, and the group once it holds no
+# one else. A user or a group of these names that it did not make is left.
+remove_build_accounts() {
+  others=no
+  number=1
+  while [ "${number}" -le "${build_user_count}" ]; do
+    build_name=$(build_user_name "${number}")
+    read_account "${build_name}"
+    if [ -z "${account_name}" ]; then
+      :
+    elif account_is_ours "${number}"; then
+      delete_build_user "${build_name}"
+      say "Removed the user ${build_name}"
+    else
+      warn "left the user ${build_name} in place: this installer did not make it"
+      others=yes
+    fi
+    number=$((number + 1))
+  done
+  read_group "${build_group}"
+  if [ -z "${group_name}" ]; then
+    return 0
+  fi
+  if [ "${group_gid}" != "${build_gid}" ]; then
+    warn "left the group ${build_group} in place: it is gid ${group_gid}, and this installer makes it gid ${build_gid}"
+    return 0
+  fi
+  for member in ${group_members}; do
+    if ! is_build_user_name "${member}"; then
+      others=yes
+    fi
+  done
+  if [ "${others}" = yes ]; then
+    warn "left the group ${build_group} in place: it holds accounts this installer did not make"
+  else
+    delete_build_group
+    say "Removed the group ${build_group}"
+  fi
+}
+
+# Removes the program of the install and what a run that stopped left beside it.
+remove_daemon_program() {
+  for path in "${daemon_root}" "${daemon_root}".new.* "${daemon_root}".previous.*; do
+    if [ -e "${path}" ] || [ -L "${path}" ]; then
+      as_root "${rm}" -rf "${path}" || die "could not remove ${path}"
+      say "Removed ${path}"
+    fi
+  done
+}
+
+# Removes directory $1, root's, once nothing is in it, and says when something is.
+remove_root_dir_if_empty() {
+  if [ ! -d "$1" ] || [ -L "$1" ]; then
+    return 0
+  fi
+  if [ -n "$(find "$1/" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
+    say "Left $1 in place: it holds more than the daemon keeps there"
+  else
+    as_root "${rmdir}" "$1" || die "could not remove $1"
+    say "Removed $1"
+  fi
+}
+
+# Removes what the daemon keeps in /nix/var/nix, and the directories above it
+# once nothing else is in them.
+remove_daemon_state() {
+  for dir in "${socket_dir}" "${pool_dir}"; do
+    if [ -d "${dir}" ] && [ ! -L "${dir}" ]; then
+      as_root "${rm}" -rf "${dir}" || die "could not remove ${dir}"
+      say "Removed ${dir}"
+    fi
+  done
+  remove_root_dir_if_empty "${system_state}"
+  remove_root_dir_if_empty "${nix_root}/var"
+}
+
+# Dies unless /nix, which holds no store, is root's and this installer's or this
+# user's, and the directories the daemon keeps its state in are as
+# check_daemon_dirs wants them. Sets user_owned and acl_scan as check_daemon_store
+# does.
+check_nix_without_store() {
+  user_owned=no
+  name_store "${nix_root}" ""
+  owner=$(owner_of "${nix_root}") || die "cannot read the owner of ${nix_root}; leaving it in place"
+  case ${owner} in
+    "${root_uid}") check_nix_adopted "${nix_root}" "" "" ;;
+    "$(id -u)") user_owned=yes ;;
+    *) die "${nix_root} belongs to uid ${owner}, not to root or $(id -un); leaving it in place" ;;
+  esac
+  check_daemon_dirs "${nix_root}"
+  note_acl_scan "${nix_root}"
+}
+
+# Dies when /nix or the store is a link, or the store is neither the daemon's
+# nor this user's, or /nix is another account's, before anything is removed. On
+# macOS the volume is what --remove-store removes.
+check_daemon_store_removable() {
+  for path in "${nix_root}" "${store}"; do
+    if [ -L "${path}" ]; then
+      die "${path} is a symbolic link; leaving everything in place"
+    fi
+  done
+  case ${os}-${remove_store} in
+    macos-yes) find_store_volume_macos ;;
+    *)
+      if [ -d "${store}" ]; then
+        check_daemon_store "${nix_root}" recorded
+      elif [ -d "${nix_root}" ]; then
+        check_nix_without_store
+      fi
+      ;;
+  esac
+}
+
+# Gives what is in the store to the user who runs this, who may remove it, or
+# install nova-nix for one user with it, as a single-user install keeps it. Its
+# group's and everyone's write bits go too, since the store is given to the
+# user's own group, which others may be in. All of it is done while /nix is
+# still root's, so that this user cannot put a link in the place of the store
+# for root's chmod and chown to follow; /nix is given last.
+hand_back_store() {
+  if [ ! -d "${store}" ]; then
+    return 0
+  fi
+  check_plain_dir "${store}"
+  as_root "${chmod}" -R go-w "${store}" || die "could not remove the write bits of ${store}"
+  as_root "${chmod}" 0755 "${store}" || die "could not set the mode of ${store}"
+  as_root "${chown}" -R -h "$(id -u):$(id -g)" "${store}" || die "could not give ${store} to $(id -un)"
+}
+
+# Removes the record in /nix that /nix is root's for the daemon, the last thing
+# an install for every user leaves, so that a run that stops before it is found
+# by it, and finished by running this again.
+remove_daemon_record() {
+  as_root "${rm}" -f "${daemon_record}" || die "could not remove ${daemon_record}"
+}
+
+# Gives /nix to the user who runs this, once the store in it and the rest of the
+# install are done with, and then removes the record. A run that stops between
+# leaves the record, in a /nix that is root's or this user's, and running it again
+# takes /nix back and finishes.
+hand_back_nix_root() {
+  if [ -d "${store}" ]; then
+    as_root "${chown}" -h "$(id -u):$(id -g)" "${nix_root}" || die "could not give ${nix_root} to $(id -un)"
+    say "The store in ${store} is $(id -un)'s now; --uninstall --remove-store removes it"
+  fi
+  remove_daemon_record
+}
+
+# Removes the store. /nix and the directories the daemon kept its state in go
+# with the rest of the install.
+remove_daemon_store_linux() {
+  if [ -d "${store}" ]; then
+    as_root "${rm}" -rf "${store}" || die "could not remove ${store}"
+    say "Removed ${store}"
+  fi
+}
+
+# The order is the checks, which refuse before anything changes, then /nix and
+# the directories the daemon keeps its state in, taken for root and recorded, and
+# the checks again on what only root can change; then the service, the store, the
+# startup file lines, the build users, the program and the daemon's state. The
+# record is the last to go, after /nix is given back to this user, or before it is
+# removed with the store, so that a run that stops anywhere before it is found by
+# it and finished by running this again. Where upstream Nix manages the store this
+# refuses before anything changes: upstream makes the same build users and group,
+# which are traces of an install for every user though they are not this
+# installer's, and the store is not this installer's to hand back or remove. A
+# store on a macOS volume that --remove-store deletes is not taken first, since
+# nothing under it is read or changed before the volume goes.
+uninstall_daemon() {
+  if ! daemon_traces; then
+    say "nova-nix is not installed for every user on this machine"
+    return 0
+  fi
+  if upstream_present; then
+    die "upstream Nix manages ${store} on this machine; leaving everything in place"
+  fi
+  check_daemon_tools
+  check_root_access
+  check_daemon_store_removable
+  check_acl_tools
+  case ${os}-${remove_store} in
+    macos-yes) ;;
+    *)
+      freeze_nix "${state_removing}"
+      check_daemon_root
+      check_daemon_store_removable
+      if [ -d "${nix_root}" ]; then
+        write_daemon_record "${state_removing}"
+      fi
+      ;;
+  esac
+  if [ -f "${service_file}" ]; then
+    remove_service || die "could not remove the service ${service_file}"
+    say "Removed the service ${service_file}"
+  fi
+  case ${os} in
+    macos)
+      as_root "${rm}" -f "${daemon_log}" || die "could not remove ${daemon_log}"
+      ;;
+  esac
+  case ${os}-${remove_store} in
+    macos-yes) ;;
+    *) as_root "${rm}" -f "${socket}" || die "could not remove ${socket}" ;;
+  esac
+  case ${remove_store}-${os} in
+    yes-linux) remove_daemon_store_linux ;;
+    yes-macos) remove_store_macos ;;
+    *) hand_back_store ;;
+  esac
+  remove_system_lines
+  remove_build_accounts
+  remove_daemon_program
+  remove_daemon_state
+  case ${remove_store}-${os} in
+    yes-linux)
+      remove_daemon_record
+      remove_root_dir_if_empty "${nix_root}"
+      ;;
+    yes-macos) ;;
+    *) hand_back_nix_root ;;
+  esac
+  if [ "${remove_store}" = yes ]; then
+    remove_user_state
+  fi
+  say "nova-nix is removed for every user."
 }
 
 # ---------------------------------------------------------------------------
@@ -3204,7 +3624,9 @@ uninstall_nova_nix() {
     yes-linux) remove_store_linux ;;
     yes-macos) remove_store_macos ;;
     *)
-      if [ -d "${store}" ]; then
+      if daemon_present; then
+        say "nova-nix is installed for every user on this machine; --uninstall --daemon removes that"
+      elif [ -d "${store}" ]; then
         say "The store in ${store} is kept; --uninstall --remove-store removes it"
       fi
       ;;
@@ -3229,6 +3651,8 @@ main() {
   daemon_swapped=no
   daemon_stopped=no
   daemon_service_kept=no
+  # The copy of a root-owned file drop_line_as_root is rewriting.
+  edit_tmp=
   # Whether the store is to be given to root, and whether any of what is is
   # this user's, whether an ACL entry could be on it, and whether the program in
   # place is one this installer installed.
@@ -3343,7 +3767,7 @@ main() {
       refuse_when_daemon_present
       setup_store
       ;;
-    uninstall-yes) usage_error "--uninstall does not take --daemon yet" ;;
+    uninstall-yes) uninstall_daemon ;;
     uninstall-no) uninstall_nova_nix ;;
   esac
 }
