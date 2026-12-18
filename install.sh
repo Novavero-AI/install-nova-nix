@@ -1,6 +1,6 @@
 #!/bin/sh
-# Install nova-nix for one user on Linux or macOS, upgrade it, remove it, or
-# set up its store alone.
+# Install nova-nix for one user or for every user on Linux or macOS, upgrade
+# it, remove it, or set up its store alone.
 #
 #   curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.sh | sh
 #
@@ -8,7 +8,9 @@
 # release archive and the release's SHA256SUMS, refuses an archive that does
 # not match, sets up /nix for the store, unpacks the archive into
 # ~/.nova-nix and adds its bin/ to PATH in the shell startup files, with the
-# bin/ of nova-nix's default profile, ~/.nix-profile, ahead of it.
+# bin/ of nova-nix's default profile, ~/.nix-profile, ahead of it. With
+# --daemon the archive goes to /nix/var/nova-nix instead, the store goes to
+# nova-nix's daemon, which runs as a service, and PATH is set for every user.
 #
 # Nothing happens until main, on the last line, so a download cut short does
 # nothing.
@@ -31,6 +33,61 @@ upstream_db=${system_state}/db/db.sqlite
 download_retries=3
 usage_status=2
 root_uid=0
+
+# The daemon install. The program has a directory of its own beside the system
+# state directory, since nova-nix reads that directory's profiles as garbage
+# collection roots. The socket and the pool of build users are where nova-nix
+# looks for them by default.
+daemon_min_version=0.15.0.0
+daemon_root=${nix_root}/var/nova-nix
+daemon_bin=${daemon_root}/bin
+socket_dir=${system_state}/daemon-socket
+socket=${socket_dir}/socket
+pool_dir=${system_state}/userpool
+# The directories under /nix the daemon keeps its state in, parent first, which
+# must be root's before it runs.
+daemon_dirs='var var/nix var/nix/daemon-socket var/nix/userpool'
+# The file in /nix that records that this installer made /nix root's, for the
+# daemon, and how far it got: converting while an install has taken /nix and is
+# not done, and installed once its daemon ran and settled. It stays until /nix is
+# given back or removed, so that a run that stops anywhere between is found by
+# it, and a /nix that is root's for another reason is not taken for this
+# installer's. A program under /nix is this installer's to put back only when
+# the record says installed.
+daemon_record_name=.nova-nix-daemon
+daemon_record=${nix_root}/${daemon_record_name}
+daemon_record_note="/nix is root's for the nova-nix daemon; install.sh --uninstall --daemon gives it back"
+state_converting=converting
+state_installed=installed
+daemon_unit_name=nova-nix-daemon.service
+daemon_unit=/etc/systemd/system/${daemon_unit_name}
+# How long a start waits for the daemon to answer, how often it looks, and how
+# long the daemon must then stay the same process: a daemon that answers and
+# dies is not up. Under systemd a daemon that dies is started again after
+# daemon_restart_seconds, and one that dies daemon_start_burst times in
+# daemon_start_window_seconds is left stopped.
+daemon_wait_seconds=60
+poll_seconds=1
+daemon_settle_seconds=3
+daemon_restart_seconds=5
+daemon_start_window_seconds=60
+daemon_start_burst=5
+# The expression a client asks the daemon to add to the store to show that it
+# answers: a derivation, which is added to the store as a file and never built,
+# so its system is a fixed string and not the machine's.
+daemon_probe_expression='derivation { name = "nova-nix-installer-check"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" ":" ]; }'
+# How long one question to the daemon may take before the daemon is taken as not
+# answering, since nova-nix's client waits for as long as the daemon is silent,
+# and the PATH the question is asked with.
+daemon_probe_seconds=10
+probe_path=/usr/bin:/bin
+# The open files and tasks the daemon may hold, as upstream's unit allows its
+# daemon, since each client and each build holds several.
+daemon_limit=1048576
+# The build users, as upstream's installer makes them: build_user_count
+# accounts, numbered from 1, in the group build_group.
+build_group=nixbld
+build_user_count=32
 
 # What nova-nix keeps for this user besides the store: the default profile's
 # link in the home directory, the profiles under its state directory, the
@@ -66,6 +123,18 @@ fish_line=$(fish_line_for "${install_dir}/bin")
 profile_bin=.nix-profile/bin
 profile_path_line=$(path_line_for "${profile_bin}")
 profile_fish_line=$(fish_line_for "${profile_bin}")
+# The same lines for a directory of the machine's, which the system's startup
+# files give every user's shell.
+# shellcheck disable=SC2016
+abs_path_line_for() {
+  printf 'case ":${PATH}:" in *":%s:"*) ;; *) export PATH="%s:${PATH}" ;; esac # added by the nova-nix installer' "$1" "$1"
+}
+# shellcheck disable=SC2016
+abs_fish_line_for() {
+  printf 'if not contains -- "%s" $PATH; set -gx PATH "%s" $PATH; end # added by the nova-nix installer' "$1" "$1"
+}
+daemon_path_line=$(abs_path_line_for "${daemon_bin}")
+daemon_fish_line=$(abs_fish_line_for "${daemon_bin}")
 
 # macOS: the volume that holds /nix, how fstab mounts it, and the
 # LaunchDaemon that mounts it at boot. The volume is case-sensitive, so
@@ -94,8 +163,11 @@ rmdir=/bin/rmdir
 chmod=/bin/chmod
 mv=/bin/mv
 rm=/bin/rm
+cp=/bin/cp
 ed=/bin/ed
+tar=/usr/bin/tar
 stat=/usr/bin/stat
+root_probe=/usr/bin/true
 diskutil=/usr/sbin/diskutil
 launchctl=/bin/launchctl
 plutil=/usr/bin/plutil
@@ -114,12 +186,16 @@ die() {
 
 usage() {
   cat <<'EOF'
-Install nova-nix for this user, upgrade or remove it, or set up its store alone.
+Install nova-nix for this user or for every user, upgrade or remove it, or set
+up its store alone.
 
-Usage: install.sh [--version VERSION | --from DIR]
+Usage: install.sh [--daemon] [--version VERSION | --from DIR]
        install.sh --store-only
        install.sh --uninstall [--remove-store]
 
+  --daemon           install for every user of this machine: make the build
+                     users, give the store to nova-nix's daemon, and start the
+                     daemon now and at boot
   --version VERSION  install this release (for example 0.10.0.0), not the latest
   --from DIR         install the archive in DIR, checked against DIR/SHA256SUMS
   --store-only       set up /nix for the store, and install nothing
@@ -207,6 +283,10 @@ detect_platform() {
       chown=/bin/chown
       stat_flag=-c
       private_group=$(user_private_group)
+      build_gid=30000
+      build_first_uid=30001
+      build_user_prefix=nixbld
+      service_file=${daemon_unit}
       ;;
     macos)
       requirement='it needs macOS 26 or newer'
@@ -215,6 +295,9 @@ detect_platform() {
       private_group=
       ;;
   esac
+  # The ids on either side of the build users', which find compares with.
+  uid_above=$((build_first_uid - 1))
+  uid_below=$((build_first_uid + build_user_count))
 }
 
 # ---------------------------------------------------------------------------
@@ -379,8 +462,18 @@ discard_made_volume() {
 }
 
 # Runs on every exit. A previous install still set aside goes back unless
-# the new one is in its place, and is named if it cannot.
+# the new one is in its place, and is named if it cannot. The same goes for the
+# program of an install for every user, which roll_back_program puts back. A
+# question to the daemon that is still being asked, and the watch that ends it,
+# are stopped.
 cleanup() {
+  roll_back_program
+  if [ -n "${probe_pid}" ]; then
+    kill "${probe_pid}" 2>/dev/null || :
+  fi
+  if [ -n "${watchdog_pid}" ]; then
+    kill "${watchdog_pid}" 2>/dev/null || :
+  fi
   if [ -n "${made_uuid}" ] && ! fstab_records "${made_uuid}"; then
     discard_made_volume
   fi
@@ -580,6 +673,19 @@ check_root_unclaimed() {
   esac
 }
 
+# Sets root_shown and store_shown to how a message names the directory $1 that
+# holds a store, and the store in it, or the volume $2, when one is given, that a
+# mount point made only to look at it stands for.
+name_store() {
+  if [ -n "$2" ]; then
+    root_shown="the root of the volume $2"
+    store_shown="the store on the volume $2"
+  else
+    root_shown=$1
+    store_shown=$1/store
+  fi
+}
+
 # Dies unless the store in directory $1 is this user's, as above. Sets
 # claim=yes when $1 is root's and holds no one's entries, for the caller to
 # give to this user, and claim=no when it is this user's already. A
@@ -590,13 +696,7 @@ check_root_unclaimed() {
 # of a mount point made only to look.
 check_store_owner() {
   claim=no
-  if [ -n "${3:-}" ]; then
-    root_shown="the root of the volume $3"
-    store_shown="the store on the volume $3"
-  else
-    root_shown=$1
-    store_shown=$1/store
-  fi
+  name_store "$1" "${3:-}"
   [ -d "$1" ] || die "${root_shown} is not a directory; leaving it in place"
   owner=$(owner_of "$1") || die "cannot read the owner of ${root_shown}, so whose store it holds cannot be told; leaving it in place"
   if [ "${owner}" = "$(id -u)" ]; then
@@ -1333,6 +1433,1443 @@ remove_user_state() {
 }
 
 # ---------------------------------------------------------------------------
+# The daemon: nova-nix for every user
+# ---------------------------------------------------------------------------
+#
+# --daemon puts nova-nix in /nix/var/nova-nix, where only root can change it,
+# and runs `nova-nix daemon` from there as a service of the machine. The store
+# is the daemon's: /nix/store is root's, in the group nixbld whose members are
+# the build users, which may add to it and remove only what is theirs. Every
+# other user reaches the store through the daemon's socket, and a build the
+# daemon runs for them runs as one of the build users, never as them or as
+# root.
+#
+# Everything that can refuse for what the machine holds runs before the first
+# change, and each change can be made again, so a run that stops partway is
+# finished by running it again. Where /nix or a directory the daemon keeps its
+# state in is this user's, root then takes it, before anything is read from it to
+# decide or given to anyone, and looks again at what only root can change, so
+# nothing this user puts there afterwards is reached. A failure does not undo the
+# build users, the store's owner or the startup file lines, which are harmless
+# and which a run again completes. It does undo the program: the previous one is
+# put back with its service definition, and started if it was running, when the
+# record says this installer installed it; a program of no such record is
+# removed. A daemon that does not answer a
+# client, or does not stay up, is a failure, so a program that cannot run does
+# not replace one that can. With the release, the service definition and the
+# daemon as they should be, running it again leaves the program and the service
+# as they are and does not start the daemon again.
+
+# The path of the system tool $1, found in the directories root's tools are in,
+# some of which a user's PATH leaves out. Root is given a tool by this path, so
+# it never runs one that a user put on PATH.
+tool_path() {
+  for tool_dir in /usr/sbin /sbin /usr/bin /bin; do
+    if [ -x "${tool_dir}/$1" ]; then
+      printf '%s\n' "${tool_dir}/$1"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Sets the paths of the tools that make accounts, run the service and check the
+# archive root unpacks, or dies naming those this machine lacks. setfacl and
+# getfacl are empty when the machine has none, which check_acl_tools says matters
+# only when part of /nix could carry an entry this user put there.
+find_linux_tools() {
+  missing=
+  groupadd=$(tool_path groupadd) || missing="${missing} groupadd"
+  useradd=$(tool_path useradd) || missing="${missing} useradd"
+  usermod=$(tool_path usermod) || missing="${missing} usermod"
+  systemctl=$(tool_path systemctl) || missing="${missing} systemctl"
+  sha256sum=$(tool_path sha256sum) || missing="${missing} sha256sum"
+  setfacl=$(tool_path setfacl) || setfacl=
+  getfacl=$(tool_path getfacl) || getfacl=
+  command -v getent >/dev/null 2>&1 || missing="${missing} getent"
+  [ -z "${missing}" ] || die "the install needs${missing}, which this machine does not have"
+}
+
+# Dies unless this machine can run the daemon.
+check_daemon_platform() {
+  case ${os} in
+    linux)
+      if [ ! -d /run/systemd/system ]; then
+        die "the daemon runs as a systemd service, and this machine was not booted with systemd"
+      fi
+      find_linux_tools
+      if [ -r /sys/fs/selinux/enforce ] && [ "$(cat /sys/fs/selinux/enforce)" = 1 ]; then
+        die "SELinux is enforcing on this machine, and the install writes no policy for the daemon; set it to permissive, or install nova-nix for one user"
+      fi
+      ;;
+    macos) die "the install for every user is not available on macOS yet" ;;
+  esac
+}
+
+# Asks for the password once, before anything is downloaded, and dies when root
+# is not to be had.
+check_root_access() {
+  as_root "${root_probe}" || die "the install needs root, and ${sudo} would not run a command as root"
+}
+
+# ---------------------------------------------------------------------------
+# The build users
+# ---------------------------------------------------------------------------
+#
+# The group nixbld and the users nixbld1 to nixbld32 in it, as upstream's
+# installer makes them. nova-nix takes a build user from the members the
+# group lists, so each user is a member as well as having the group as its
+# primary group. An account is this installer's when its name, its id, its group
+# and the note it carries are the ones made here, and an account or a group of
+# these names or ids that is anything else is refused, since a build would run
+# as it.
+
+build_user_name() { printf '%s%s\n' "${build_user_prefix}" "$1"; }
+build_user_uid() { printf '%s\n' "$((build_first_uid + $1 - 1))"; }
+build_user_note() { printf 'nova-nix build user %s\n' "$1"; }
+
+# Whether $1 names one of the build users.
+is_build_user_name() {
+  case $1 in
+    "${build_user_prefix}"*) ;;
+    *) return 1 ;;
+  esac
+  build_number=${1#"${build_user_prefix}"}
+  case ${build_number} in
+    '' | 0* | *[!0-9]*) return 1 ;;
+  esac
+  [ "${build_number}" -le "${build_user_count}" ]
+}
+
+# Sets account_name, account_uid, account_gid and account_note to what the user
+# database holds for the account named or numbered $1, and leaves account_name
+# empty when it holds none.
+read_account() {
+  account_name=
+  account_uid=
+  account_gid=
+  account_note=
+  case ${os} in
+    linux)
+      entry=$(getent passwd "$1") || return 0
+      IFS=: read -r account_name _ account_uid account_gid account_note _ <<EOF
+${entry}
+EOF
+      ;;
+  esac
+}
+
+# Sets group_name, group_gid and group_members, the members as words, to what
+# the group database holds for the group named or numbered $1, and leaves
+# group_name empty when it holds none.
+read_group() {
+  group_name=
+  group_gid=
+  group_members=
+  case ${os} in
+    linux)
+      entry=$(getent group "$1") || return 0
+      IFS=: read -r group_name _ group_gid members <<EOF
+${entry}
+EOF
+      group_members=$(printf '%s' "${members}" | tr ',' ' ')
+      ;;
+  esac
+}
+
+# Dies unless the group nixbld is absent or this installer's, and sets
+# group_name to its name when it is there.
+check_build_group() {
+  read_group "${build_group}"
+  if [ -n "${group_name}" ]; then
+    if [ "${group_gid}" != "${build_gid}" ]; then
+      die "the group ${build_group} exists with gid ${group_gid}, and this installer makes it gid ${build_gid}; leaving everything in place"
+    fi
+    for member in ${group_members}; do
+      is_build_user_name "${member}" \
+        || die "the group ${build_group} lists ${member}, which this installer did not add to it; leaving everything in place"
+    done
+  else
+    read_group "${build_gid}"
+    if [ -n "${group_name}" ]; then
+      die "gid ${build_gid} belongs to ${group_name}, so the group ${build_group} cannot have it; leaving everything in place"
+    fi
+  fi
+}
+
+# Whether the account read last is the build user numbered $1 as this installer
+# makes it.
+account_is_ours() {
+  case ${os} in
+    linux)
+      [ "${account_note}" = "$(build_user_note "$1")" ] \
+        && [ "${account_uid}" = "$(build_user_uid "$1")" ] \
+        && [ "${account_gid}" = "${build_gid}" ]
+      ;;
+  esac
+}
+
+# Dies unless the build user numbered $1 is absent, with its uid free, or this
+# installer's, and sets account_name to its name when it is there.
+check_build_user() {
+  build_name=$(build_user_name "$1")
+  build_uid=$(build_user_uid "$1")
+  read_account "${build_name}"
+  if [ -n "${account_name}" ]; then
+    account_is_ours "$1" \
+      || die "the user ${build_name} exists, and this installer did not make it: it is not uid ${build_uid} in the group ${build_group} noted '$(build_user_note "$1")'; leaving everything in place"
+  else
+    read_account "${build_uid}"
+    if [ -n "${account_name}" ]; then
+      die "uid ${build_uid} belongs to ${account_name}, so the build user ${build_name} cannot have it; leaving everything in place"
+    fi
+  fi
+}
+
+check_build_accounts() {
+  check_build_group
+  number=1
+  while [ "${number}" -le "${build_user_count}" ]; do
+    check_build_user "${number}"
+    number=$((number + 1))
+  done
+}
+
+create_build_group() {
+  case ${os} in
+    linux)
+      as_root "${groupadd}" --system --gid "${build_gid}" "${build_group}" \
+        || die "could not make the group ${build_group}"
+      ;;
+  esac
+}
+
+# Makes build user $1, a member of the group, with no home, no shell to log in
+# with and no password.
+create_build_user() {
+  case ${os} in
+    linux)
+      as_root "${useradd}" --system --no-user-group --uid "$(build_user_uid "$1")" \
+        --gid "${build_group}" --groups "${build_group}" --home-dir /var/empty \
+        --shell /sbin/nologin --comment "$(build_user_note "$1")" --password '!' \
+        "$(build_user_name "$1")" \
+        || die "could not make the build user $(build_user_name "$1")"
+      ;;
+  esac
+}
+
+# Makes the user $1 a member of the group, which it lists.
+add_to_build_group() {
+  case ${os} in
+    linux)
+      as_root "${usermod}" --append --groups "${build_group}" "$1" \
+        || die "could not add $1 to the group ${build_group}"
+      ;;
+  esac
+}
+
+# Makes the group and the users that are missing, and adds to the group the
+# users of this installer's that it does not list. The checks run again, since
+# they are what tell what is missing.
+make_build_accounts() {
+  say "Making the group ${build_group} and the build users $(build_user_name 1) to $(build_user_name "${build_user_count}"); this needs root"
+  check_build_group
+  if [ -z "${group_name}" ]; then
+    create_build_group
+  fi
+  read_group "${build_group}"
+  listed=${group_members}
+  number=1
+  while [ "${number}" -le "${build_user_count}" ]; do
+    check_build_user "${number}"
+    if [ -z "${account_name}" ]; then
+      create_build_user "${number}"
+    else
+      case " ${listed} " in
+        *" ${account_name} "*) ;;
+        *) add_to_build_group "${account_name}" ;;
+      esac
+    fi
+    number=$((number + 1))
+  done
+}
+
+# ---------------------------------------------------------------------------
+# The system's configuration
+# ---------------------------------------------------------------------------
+#
+# nova-nix's daemon reads /etc/nix/nix.conf, and as root defaults the build
+# users' group to nixbld and the trusted users to root, so the install writes no
+# file there. One that is there is read as root's, as is each file it includes,
+# so each must be root's alone, and none may name another group of build users,
+# which the accounts made here would not be in.
+
+# Prints $1 when an account other than root can change it, following a link
+# there, and nothing when only root can.
+changeable_by_others() {
+  find -L "$1" -prune \( ! -user "${root_uid}" -o -perm -0020 -o -perm -0002 \) -print
+}
+
+# Prints the path of the file that the include of $2 names in the file in
+# directory $1: a name that does not start with a slash is under $1, and a . and
+# a .. in the path are collapsed in the name alone, without looking at the
+# links, as nova-nix does.
+conf_include_path() {
+  case $2 in
+    /*) joined=$2 ;;
+    *) joined=$1/$2 ;;
+  esac
+  printf '%s\n' "${joined}" | awk '{
+    count = split($0, parts, "/")
+    depth = 0
+    for (at = 1; at <= count; at++) {
+      if (parts[at] == "" || parts[at] == ".") continue
+      if (parts[at] == "..") { if (depth > 0) depth--; continue }
+      kept[++depth] = parts[at]
+    }
+    out = ""
+    for (at = 1; at <= depth; at++) out = out "/" kept[at]
+    print (out == "" ? "/" : out)
+  }'
+}
+
+# Prints what the daemon reads from the settings file $1, in the order it reads
+# it, one item to a line, its fields separated by tabs: "set", a setting's name
+# and its value; or "error" and why the daemon would refuse the file, or why it
+# cannot be trusted. The words of a line are separated by spaces, tabs and
+# returns, a # ends a line, and a setting is "name = value". A file that
+# "include FILE" or "!include FILE" names is read at that line, a name that does
+# not start with a slash being under the directory of the file that names it;
+# "include" fails when the file cannot be read, "!include" goes on without it,
+# and a file that includes one being read is refused. $2 lists the files being
+# read, one to a line, the outermost first. A file read for the daemon must be
+# root's alone, and so must the directory it is in, or the nearest one there is
+# when a "!include" names a file that is not there, which could be made.
+conf_stream() {
+  conf_file=$1
+  conf_chain=$2
+  conf_dir=${conf_file%/*}
+  if ! others=$(changeable_by_others "${conf_file}") || ! others_dir=$(changeable_by_others "${conf_dir:-/}"); then
+    printf 'error\tcannot read %s\t\n' "${conf_file}"
+    return 0
+  fi
+  if [ -n "${others}" ] || [ -n "${others_dir}" ]; then
+    printf 'error\t%s is not root'\''s alone, so accounts other than root can change what the daemon reads\t\n' "${conf_file}"
+    return 0
+  fi
+  conf_items=$(awk '{
+    sub(/#.*/, "")
+    gsub(/[\t\r]/, " ")
+    if (NF == 0) next
+    if ($1 == "include" || $1 == "!include") {
+      if (NF == 2) { print ($1 == "include" ? "include" : "optional") "\t" $2 "\t"; next }
+      print "error\tsyntax error in a configuration line\t"; next
+    }
+    if (NF >= 2 && $2 == "=") {
+      value = $3
+      for (field = 4; field <= NF; field++) value = value " " $field
+      print "set\t" $1 "\t" value; next
+    }
+    print "error\tsyntax error in a configuration line\t"
+  }' "${conf_file}") || {
+    printf 'error\tcannot read %s\t\n' "${conf_file}"
+    return 0
+  }
+  tab=$(printf '\t')
+  while IFS="${tab}" read -r item_kind item_a item_b; do
+    case ${item_kind} in
+      set) printf 'set\t%s\t%s\n' "${item_a}" "${item_b}" ;;
+      error) printf 'error\t%s: %s\t\n' "${conf_file}" "${item_a}" ;;
+      include | optional)
+        target=$(conf_include_path "${conf_dir:-/}" "${item_a}")
+        case "
+${conf_chain}
+" in
+          *"
+${target}
+"*)
+            printf 'error\t%s includes %s, which is being read already\t\n' "${conf_file}" "${target}"
+            continue
+            ;;
+        esac
+        if [ -f "${target}" ]; then
+          (conf_stream "${target}" "${conf_chain}
+${target}")
+        elif [ "${item_kind}" = include ]; then
+          printf 'error\t%s includes %s, which cannot be read\t\n' "${conf_file}" "${target}"
+        else
+          absent_dir=${target%/*}
+          while [ -n "${absent_dir}" ] && [ ! -d "${absent_dir}" ]; do
+            absent_dir=${absent_dir%/*}
+          done
+          absent_others=$(changeable_by_others "${absent_dir:-/}") || absent_others=${absent_dir:-/}
+          if [ -n "${absent_others}" ]; then
+            printf 'error\t%s may include %s, which an account other than root can make\t\n' "${conf_file}" "${target}"
+          fi
+        fi
+        ;;
+    esac
+  done <<EOF
+${conf_items}
+EOF
+}
+
+check_system_config() {
+  conf_dir=/etc/nix
+  conf=${conf_dir}/nix.conf
+  if [ -e "${conf_dir}" ]; then
+    [ -d "${conf_dir}" ] || die "${conf_dir} is not a directory; leaving it in place"
+    found=$(changeable_by_others "${conf_dir}") || die "cannot read ${conf_dir}; leaving it in place"
+    [ -z "${found}" ] || die "${conf_dir} is not root's alone, so accounts other than root can change what the daemon reads; leaving it in place"
+  fi
+  if [ ! -e "${conf}" ]; then
+    return 0
+  fi
+  [ -f "${conf}" ] || die "${conf} is not a file; leaving it in place"
+  conf_settings=$(conf_stream "${conf}" "${conf}")
+  conf_group_set=no
+  conf_group=
+  tab=$(printf '\t')
+  while IFS="${tab}" read -r item_kind item_a item_b; do
+    case ${item_kind} in
+      error) die "${item_a}; leaving it in place" ;;
+      set)
+        if [ "${item_a}" = build-users-group ]; then
+          conf_group_set=yes
+          conf_group=${item_b}
+        fi
+        ;;
+    esac
+  done <<EOF
+${conf_settings}
+EOF
+  if [ "${conf_group_set}" = yes ] && [ "${conf_group}" != "${build_group}" ]; then
+    die "${conf} sets build-users-group to '${conf_group}', and the build users here are in ${build_group}; set it to ${build_group} or remove it, then run this again"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# The store, for the daemon
+# ---------------------------------------------------------------------------
+#
+# The store is the daemon's when /nix is root's, /nix/store is root's in the
+# build users' group, and everything in it is root's or a build user's and
+# can be written by no one else. A store that is this user's, as a single-user
+# install leaves it, is given to root, and so is one that a run of this
+# installer stopped partway through giving, which its record says. One that is
+# root's and empty, or none, is made. A root's /nix that holds more is taken over
+# only when it is shown to be this installer's: it holds its record, or the
+# machine holds the service, the program or a build user that only this
+# installer makes. Another account's is refused, as it is for a single-user
+# install. Whatever the store is, the directories the daemon keeps its socket and
+# its pool of build users in must be root's, since a user who could change them
+# could stand in for the daemon.
+#
+# Until /nix and those directories are root's, this user can replace what is in
+# them with a link or a program of their own, so each is looked at twice: once to
+# refuse what cannot be taken, which changes nothing, and again once freeze_nix
+# has made them root's, which is the look that counts. What is given to root
+# loses its ACL entries, which stay when the owner changes and, on a directory
+# this user owned, can let this user go on changing what root keeps in it, and is
+# looked at again afterwards for anything that came into it in the meantime.
+
+# Dies unless the store in directory $1, which holds a store, is the daemon's or
+# is on its way to being. The owner of $1 is in owner. A build's own directories,
+# in the store's state directory, are not looked into for who can change them: a
+# build that ended badly leaves them for the next build of its derivation to
+# clear, and the sandbox's /tmp in one is open to everyone.
+check_daemon_store_tree() {
+  case ${owner} in
+    "${root_uid}" | "$(id -u)") ;;
+    *) die "${root_shown} belongs to uid ${owner}, not to root or $(id -un), so the store in it is another account's; leaving it in place" ;;
+  esac
+  [ -d "$1/store" ] || die "${store_shown} is not a directory; leaving it in place"
+  found=$(find "$1/" -prune \( -perm -0020 -o -perm -0002 \) -print) \
+    || die "cannot read ${root_shown}; leaving it in place"
+  [ -z "${found}" ] || die "accounts other than its owner can change ${root_shown}; leaving it in place"
+  found=$(find "$1/store/" -prune -perm -0002 -print) || die "cannot read ${store_shown}; leaving it in place"
+  [ -z "${found}" ] || die "everyone can change ${store_shown}; leaving it in place"
+  found=$(first_store_offender "$1/store" "$(id -u)") \
+    || die "cannot read all of ${store_shown}, so whose it is and who can change it cannot be told; leaving it in place"
+  [ -z "${found}" ] || die "${store_shown}${found#"$1/store"} belongs to an account that is neither root, $(id -un) nor a build user, or everyone can change it, so the store is not the daemon's alone; leaving it in place"
+}
+
+# Prints the first entry of the store $1 that is neither root's, nor the user
+# $2's, nor a build user's, or that everyone can change and is not a link, and
+# nothing when there is none. Fails when part of the store cannot be read. What a
+# build is running in, under the store's state directory, is left out, as it is
+# for check_daemon_store_tree.
+first_store_offender() {
+  as_root "${find}" "$1" -path "$1/.nova-nix/builds/*" -prune -o \
+    \( \( ! -user "${root_uid}" ! -user "$2" ! \( -uid +"${uid_above}" -uid -"${uid_below}" \) \) \
+    -o \( ! -type l -perm -0002 \) \) -print -quit
+}
+
+# Dies when a directory the daemon keeps its state in, under directory $1, is a
+# link or is not a directory, can be changed by an account other than its owner,
+# or has an owner that is neither root nor this user. A directory of this user's
+# is left from a single-user install's daemon, or from a run that stopped before
+# giving it to root, and is given to root with the store; user_owned says so.
+check_daemon_dirs() {
+  for rel in ${daemon_dirs}; do
+    dir=$1/${rel}
+    if [ -L "${dir}" ]; then
+      die "${nix_root}/${rel} is a symbolic link; leaving it in place"
+    fi
+    [ -e "${dir}" ] || continue
+    [ -d "${dir}" ] || die "${nix_root}/${rel} is not a directory; leaving it in place"
+    found=$(find "${dir}/" -prune \( -perm -0020 -o -perm -0002 \) -print) \
+      || die "cannot read ${nix_root}/${rel}; leaving it in place"
+    [ -z "${found}" ] || die "accounts other than its owner can change ${nix_root}/${rel}; leaving it in place"
+    dir_owner=$(owner_of "${dir}") || die "cannot read the owner of ${nix_root}/${rel}; leaving it in place"
+    case ${dir_owner} in
+      "${root_uid}") ;;
+      "$(id -u)") user_owned=yes ;;
+      *) die "${nix_root}/${rel} belongs to uid ${dir_owner}, not to root or $(id -un); leaving it in place" ;;
+    esac
+  done
+}
+
+# Whether the machine holds something only this installer makes: the service
+# definition, the program under directory $1 as a nova-nix install of root's, or
+# a build user with this installer's note. An empty group of build users is not
+# enough, since upstream Nix's installer makes it too, and neither is a line in a
+# startup file or a PATH file.
+own_install_trace() {
+  if [ -f "${service_file}" ] && [ ! -L "${service_file}" ]; then
+    return 0
+  fi
+  if [ -d "$1/var/nova-nix" ] && [ ! -L "$1/var/nova-nix" ] \
+    && [ "$(owner_of "$1/var/nova-nix")" = "${root_uid}" ] && [ -f "$1/var/nova-nix/bin/nova-nix" ]; then
+    return 0
+  fi
+  number=1
+  while [ "${number}" -le "${build_user_count}" ]; do
+    read_account "$(build_user_name "${number}")"
+    if [ -n "${account_name}" ] && account_is_ours "${number}"; then
+      return 0
+    fi
+    number=$((number + 1))
+  done
+  return 1
+}
+
+# Whether directory $1, which is root's, is this installer's to take over: it
+# holds the record, or it holds nothing (on a volume, nothing but what the system
+# puts at a volume's root), or $3 names the volume the installer's fstab line or
+# LaunchDaemon records and $2 says so, or own_install_trace finds something only
+# this installer makes. A root's directory that is none of these may be another
+# tool's store, and is left as it is.
+nix_is_ours() {
+  if daemon_recorded_in "$1"; then
+    return 0
+  fi
+  if [ -n "${3:-}" ] && [ "${2:-}" = recorded ]; then
+    return 0
+  fi
+  if (check_root_unclaimed "$1") >/dev/null 2>&1; then
+    return 0
+  fi
+  own_install_trace "$1"
+}
+
+# Sets acl_scan to yes when an ACL entry could be on what is given to root in
+# directory $1: part of it is this user's, or an earlier run that took it did not
+# finish, which its record says, or it holds a store its record does not say is
+# the daemon's.
+note_acl_scan() {
+  acl_scan=no
+  if [ "${user_owned}" = yes ]; then
+    acl_scan=yes
+  elif [ "$(record_state_in "$1")" != "${state_installed}" ] && { [ -e "$1/store" ] || daemon_recorded_in "$1"; }; then
+    acl_scan=yes
+  fi
+}
+
+# Dies unless the store in directory $1 can be the daemon's, and sets convert=yes
+# when the store is not recorded as the daemon's, so that what is in it is given
+# to root and cleared of ACL entries again, and user_owned=yes when this user
+# owns $1 or a directory the daemon keeps its state in, which are given to root
+# too. $2 and $3 are those of check_store_owner, which decides a directory that
+# holds no store.
+check_daemon_store() {
+  convert=no
+  user_owned=no
+  name_store "$1" "${3:-}"
+  [ -d "$1" ] || die "${root_shown} is not a directory; leaving it in place"
+  owner=$(owner_of "$1") || die "cannot read the owner of ${root_shown}, so whose store it holds cannot be told; leaving it in place"
+  recorded_state=$(record_state_in "$1")
+  if [ "${owner}" != "${root_uid}" ]; then
+    user_owned=yes
+  elif [ "$(id -u)" != "${root_uid}" ] && ! nix_is_ours "$1" "${2:-}" "${3:-}"; then
+    die "${root_shown} belongs to uid ${root_uid} and holds more than an empty directory, and this installer has no record of it, so it is not taken over; leaving it in place"
+  fi
+  if [ -L "$1/store" ]; then
+    die "${store_shown} is a symbolic link; leaving it in place"
+  fi
+  if [ -e "$1/store" ]; then
+    check_daemon_store_tree "$1"
+    if [ "${recorded_state}" != "${state_installed}" ]; then
+      convert=yes
+    fi
+  elif [ "${owner}" != "${root_uid}" ] || [ -z "${recorded_state}" ]; then
+    check_store_owner "$1" "${2:-}" "${3:-}"
+  fi
+  check_daemon_dirs "$1"
+  note_acl_scan "$1"
+}
+
+# Dies when ACL entries are to be looked for and this machine has no tool to find
+# and clear them. On Linux they are getfacl and setfacl, from the acl package;
+# macOS has its own.
+check_acl_tools() {
+  if [ "${os}" = linux ] && [ "${acl_scan}" = yes ] && { [ -z "${setfacl}" ] || [ -z "${getfacl}" ]; }; then
+    die "part of ${nix_root} may carry an ACL entry that $(id -un) put there, which would stay once the install gives it to root; finding and clearing one needs getfacl and setfacl, which this machine does not have; install the acl package, then run this again"
+  fi
+}
+
+plan_store_linux() {
+  convert=no
+  user_owned=no
+  acl_scan=no
+  if [ -L "${nix_root}" ]; then
+    die "${nix_root} is a symbolic link; leaving it in place"
+  fi
+  if [ -e "${nix_root}" ]; then
+    check_daemon_store "${nix_root}" recorded
+  fi
+}
+
+# Dies when $1 is a link or is not a directory. Only a directory of root's is
+# looked at this way: nobody else can replace what it holds after the look.
+check_plain_dir() {
+  if [ -L "$1" ] || { [ -e "$1" ] && [ ! -d "$1" ]; }; then
+    die "$1 is a link or is not a directory; leaving it in place"
+  fi
+}
+
+# Prints the first path at $1, or below it when $2 is tree, that carries an ACL
+# entry beyond the modes, and nothing when none does. Dies when the entries
+# cannot be read, so that a tree that cannot be read is not taken for a clear one.
+first_acl() {
+  case ${os} in
+    linux)
+      if [ "${2:-}" = tree ]; then
+        acl_listing=$(as_root "${getfacl}" -R -P --skip-base --absolute-names "$1") || die "could not read the ACL entries of $1"
+      else
+        acl_listing=$(as_root "${getfacl}" --skip-base --absolute-names "$1") || die "could not read the ACL entries of $1"
+      fi
+      printf '%s\n' "${acl_listing}" | sed -n 's/^# file: //p' | head -n 1
+      ;;
+  esac
+}
+
+# Removes the ACL entries of $1, which is not a link. They stay when a file is
+# given to root, so one this user put on a directory of theirs, to go on adding
+# to it and removing from it, would stay with it, and would take effect again
+# when the directory's group mode is widened.
+clear_acls() {
+  case ${os} in
+    linux) as_root "${setfacl}" -b "$1" ;;
+  esac
+}
+
+# Removes the ACL entries of $1 and of everything below it, without following a
+# link, as clear_acls does.
+clear_acls_below() {
+  case ${os} in
+    linux) as_root "${setfacl}" -R -P -b "$1" ;;
+  esac
+}
+
+# Gives directory $1, which is not a link, to root, closed to everyone else to
+# change. The owner goes first: until then this user could put an ACL entry back
+# after it was cleared.
+take_dir() {
+  as_root "${chown}" -h 0:0 "$1" || die "could not give $1 to root"
+  as_root "${chmod}" 0755 "$1" || die "could not set the mode of $1"
+  clear_acls "$1" || die "could not clear the ACL entries of $1"
+}
+
+# Gives the tree at $1, which is not a link, to root, and closes it: no write bit
+# for group or other, no set-user-id or set-group-id bit, which a file this user
+# made would keep once it was root's, and no ACL entry. The owner goes first, for
+# the reason take_dir gives.
+take_tree() {
+  as_root "${chown}" -R -h 0:0 "$1" || die "could not give $1 to root"
+  as_root "${chmod}" -R go-w,u-s,g-s "$1" || die "could not close $1 to everyone but root"
+  clear_acls_below "$1" || die "could not clear the ACL entries in $1"
+}
+
+# Dies when something in the tree at $1, which was taken for root, is not root's
+# or carries an ACL entry: this user changed it while it was taken, and running
+# this again takes it. What is root's and closed cannot be changed by anyone
+# else, so a tree that passes stays as it is.
+check_tree_taken() {
+  found=$(as_root "${find}" "$1" ! -user "${root_uid}" -print -quit) || die "cannot read all of $1"
+  [ -z "${found}" ] || die "${found} was made while $1 was given to root, and is not root's; run this again"
+  found=$(first_acl "$1" tree)
+  [ -z "${found}" ] || die "${found} was given an ACL entry while $1 was given to root; run this again"
+}
+
+# Dies unless the store is the daemon's alone now: everything in it root's or a
+# build user's, closed to everyone else, and free of ACL entries.
+check_store_taken() {
+  found=$(first_store_offender "${store}" "${root_uid}") || die "cannot read all of ${store}"
+  [ -z "${found}" ] || die "${found} is not root's or a build user's, or everyone can change it, since it changed while ${store} was given to root; run this again"
+  found=$(first_acl "${store}" tree)
+  [ -z "${found}" ] || die "${found} was given an ACL entry while ${store} was given to root; run this again"
+}
+
+# Makes directory $1, in a directory that is root's already, root's and open to
+# everyone to enter, as it must be for the daemon to keep its socket in it where
+# every user can reach it. A directory that is there was taken by freeze_nix.
+# What this user left in the daemon's socket directory or its pool is removed: it
+# holds a socket or locks, which a single-user install's daemon left, or a user
+# put there to pass for the daemon's.
+make_root_dir() {
+  check_plain_dir "$1"
+  if [ ! -e "$1" ]; then
+    as_root "${mkdir}" -m 0755 "$1" || die "could not create $1"
+    return 0
+  fi
+  case $1 in
+    "${socket_dir}" | "${pool_dir}")
+      as_root "${find}" "$1" -mindepth 1 ! -user "${root_uid}" -delete || die "could not clear $1"
+      ;;
+  esac
+}
+
+# Whether directory $1 holds the record of an install for every user: a file
+# root made, which no one else can have made while the directory is root's.
+daemon_recorded_in() {
+  [ -f "$1/${daemon_record_name}" ] && [ ! -L "$1/${daemon_record_name}" ] \
+    && [ "$("${stat}" "${stat_flag}" %u "$1/${daemon_record_name}")" = "${root_uid}" ]
+}
+
+daemon_recorded() { daemon_recorded_in "${nix_root}"; }
+
+# Prints how far the install recorded in directory $1 got, or nothing when it
+# holds no record.
+record_state_in() {
+  if daemon_recorded_in "$1"; then
+    sed -n 's/^state=//p' "$1/${daemon_record_name}"
+  fi
+}
+
+record_state() { record_state_in "${nix_root}"; }
+
+# Records in /nix, which is root's by now, that this installer made it so and how
+# far it got, which is the state $1. A link or a file of this user's put at the
+# name while /nix was this user's is removed first, since root writes through a
+# link.
+write_daemon_record() {
+  if ! daemon_recorded; then
+    as_root "${rm}" -f "${daemon_record}" || die "could not replace ${daemon_record}"
+  fi
+  printf '%s\nstate=%s\n' "${daemon_record_note}" "$1" | as_root "${tee}" "${daemon_record}" >/dev/null \
+    || die "could not write ${daemon_record}"
+  as_root "${chown}" 0:0 "${daemon_record}" || die "could not give ${daemon_record} to root"
+  as_root "${chmod}" 0644 "${daemon_record}" || die "could not set the mode of ${daemon_record}"
+}
+
+# Gives directory $1, which is in a directory that is root's, to root when it is
+# this user's, and clears its ACL entries when any could be there. A link or
+# another account's directory is refused.
+freeze_dir() {
+  if [ -L "$1" ] || [ ! -d "$1" ]; then
+    die "$1 is a link or is not a directory; leaving it in place"
+  fi
+  dir_owner=$(owner_of "$1") || die "cannot read the owner of $1; leaving it in place"
+  case ${dir_owner} in
+    "${root_uid}")
+      if [ "${acl_scan}" = yes ]; then
+        found=$(first_acl "$1")
+        if [ -n "${found}" ]; then
+          clear_acls "$1" || die "could not clear the ACL entries of $1"
+        fi
+      fi
+      ;;
+    "$(id -u)") take_dir "$1" ;;
+    *) die "$1 belongs to uid ${dir_owner}, not to root or $(id -un); leaving it in place" ;;
+  esac
+}
+
+# Takes the program's directory, and what an earlier run left beside it, when
+# anything in it is not root's or could carry an ACL entry. The directories are
+# in /nix/var, which is root's by now, so none of them can be swapped for a link.
+freeze_program() {
+  for path in "${daemon_root}" "${daemon_root}".new.* "${daemon_root}".previous.*; do
+    if [ ! -e "${path}" ] && [ ! -L "${path}" ]; then
+      continue
+    fi
+    if [ -L "${path}" ] || [ ! -d "${path}" ]; then
+      die "${path} is a link or is not a directory; leaving it in place"
+    fi
+    found=$(as_root "${find}" "${path}" ! -user "${root_uid}" -print -quit) || die "cannot read ${path}; leaving it in place"
+    if [ -z "${found}" ] && [ "${acl_scan}" = yes ]; then
+      found=$(first_acl "${path}" tree)
+    fi
+    if [ -n "${found}" ]; then
+      take_tree "${path}"
+      check_tree_taken "${path}"
+    fi
+  done
+}
+
+# Gives /nix, the directories the daemon keeps its state in and the program's
+# directory to root, and records that /nix is root's, before anything is read
+# from them to decide or is given to anyone: until they are root's, this user can
+# put a link or a program where root is about to look or to run. Each is looked
+# at, and taken, only once the one it is in is root's, so a link this user left in
+# the place of one is found, not followed. $1 is the state the record is to hold
+# when it holds none. A /nix that is root's already is taken as it is found: no
+# one else can have changed it since check_daemon_store looked.
+freeze_nix() {
+  if [ -L "${nix_root}" ]; then
+    die "${nix_root} is a symbolic link; leaving it in place"
+  fi
+  if [ ! -e "${nix_root}" ]; then
+    return 0
+  fi
+  freeze_dir "${nix_root}"
+  if [ -z "$(record_state)" ]; then
+    write_daemon_record "$1"
+  fi
+  for rel in ${daemon_dirs}; do
+    if [ -e "${nix_root}/${rel}" ] || [ -L "${nix_root}/${rel}" ]; then
+      freeze_dir "${nix_root}/${rel}"
+    fi
+  done
+  freeze_program
+}
+
+# Gives the store to the daemon: the store and everything in it to root, and the
+# store itself to root's group of build users, in which they may add to it and
+# remove only what is theirs. /nix is root's already, and what is in the store
+# is looked at again afterwards, since this user could change it until it was
+# given away.
+make_daemon_store() {
+  if [ ! -e "${nix_root}" ]; then
+    say "Creating ${nix_root} for the store, owned by root; this needs root"
+    as_root "${mkdir}" -m 0755 "${nix_root}" || die "could not create ${nix_root}"
+    write_daemon_record "${state_converting}"
+  fi
+  check_plain_dir "${store}"
+  if [ ! -e "${store}" ]; then
+    as_root "${mkdir}" -m 0755 "${store}" || die "could not create ${store}"
+  elif [ "${convert}" = yes ]; then
+    say "Giving ${store}, and what is in it, to root; it is $(id -un)'s now"
+    take_tree "${store}"
+  fi
+  as_root "${chown}" -h "0:${build_gid}" "${store}" || die "could not give ${store} to the group ${build_group}"
+  as_root "${chmod}" 1775 "${store}" || die "could not set the mode of ${store}"
+  if [ "${convert}" = yes ]; then
+    check_store_taken
+  fi
+  for rel in ${daemon_dirs}; do
+    make_root_dir "${nix_root}/${rel}"
+  done
+}
+
+# ---------------------------------------------------------------------------
+# The program and the service
+# ---------------------------------------------------------------------------
+
+# Whether this machine has an install for every user: its service, its program
+# or the record it keeps in /nix.
+daemon_present() {
+  [ -e "${service_file}" ] || [ -e "${daemon_root}" ] || [ -L "${daemon_root}" ] || daemon_recorded
+}
+
+# Dies when this machine has an install for every user, which a plain install
+# would leave unserved or take the store from.
+refuse_when_daemon_present() {
+  if daemon_present; then
+    die "nova-nix is installed for every user on this machine; run this with --daemon to upgrade it, or --uninstall --daemon to remove it"
+  fi
+}
+
+# Whether directory $1 is a nova-nix install that only root can change.
+program_dir_ok() {
+  [ -d "$1" ] && [ ! -L "$1" ] && [ -f "$1/bin/nova-nix" ] || return 1
+  others=$(changeable_by_others "$1") || return 1
+  [ -z "${others}" ]
+}
+
+# Dies when the program's directory is there and is not a nova-nix install that
+# only root can change, which the new install replaces, and sets previous_ours to
+# yes when the record says this installer installed it. Whatever else is there,
+# a program of no record, which this user could have put there, is replaced and
+# never run, restored or started again. Runs only once freeze_nix has made the
+# directory root's.
+check_daemon_root() {
+  previous_ours=no
+  if [ ! -e "${daemon_root}" ] && [ ! -L "${daemon_root}" ]; then
+    return 0
+  fi
+  if [ -L "${daemon_root}" ] || [ ! -d "${daemon_root}" ]; then
+    die "${daemon_root} is not a directory; leaving it in place"
+  fi
+  found=$(changeable_by_others "${daemon_root}") || die "cannot read ${daemon_root}; leaving it in place"
+  [ -z "${found}" ] || die "${daemon_root} is not root's alone; leaving it in place"
+  [ -f "${daemon_root}/bin/nova-nix" ] || die "${daemon_root} exists and does not hold a nova-nix install; leaving it in place"
+  if [ "$(record_state)" = "${state_installed}" ]; then
+    previous_ours=yes
+  fi
+}
+
+# Clears what an earlier run left beside the program, in a directory that is
+# root's by now. A staged copy is removed. The previous install an earlier run
+# moved aside takes the program's place only when the record says this installer
+# installed it and it is still an install only root can change, since the
+# program in place may be one that run never saw start; otherwise it is removed.
+settle_program_leftovers() {
+  for path in "${daemon_root}".new.*; do
+    if [ -e "${path}" ] || [ -L "${path}" ]; then
+      as_root "${rm}" -rf "${path}" || die "could not remove ${path}"
+    fi
+  done
+  for path in "${daemon_root}".previous.*; do
+    if [ ! -e "${path}" ] && [ ! -L "${path}" ]; then
+      continue
+    fi
+    if [ "$(record_state)" = "${state_installed}" ] && program_dir_ok "${path}/install"; then
+      as_root "${rm}" -rf "${daemon_root}" || die "could not remove ${daemon_root}"
+      as_root "${mv}" "${path}/install" "${daemon_root}" || die "could not put the previous install back in ${daemon_root}"
+      say "Put the previous install back in ${daemon_root}"
+    fi
+    as_root "${rm}" -rf "${path}" || die "could not remove ${path}"
+  done
+}
+
+# Whether release $1 is at least release $2, comparing the numbers between the
+# dots from the first.
+version_at_least() {
+  have=$1
+  need=$2
+  while [ -n "${have}${need}" ]; do
+    have_part=${have%%.*}
+    need_part=${need%%.*}
+    if [ "${have_part:-0}" -gt "${need_part:-0}" ]; then
+      return 0
+    elif [ "${have_part:-0}" -lt "${need_part:-0}" ]; then
+      return 1
+    fi
+    case ${have} in
+      *.*) have=${have#*.} ;;
+      *) have= ;;
+    esac
+    case ${need} in
+      *.*) need=${need#*.} ;;
+      *) need= ;;
+    esac
+  done
+}
+
+# Dies unless release $1 is one that serves a store to every user.
+check_release_floor() {
+  version_at_least "$1" "${daemon_min_version}" \
+    || die "nova-nix $1 does not serve a store to every user; --daemon needs ${daemon_min_version} or newer"
+}
+
+# Dies unless this user may install for every user, before anything is
+# downloaded or changed. The user's own install is a dead end for the PATH
+# lines it keeps and the store it holds, so it goes first. What this looks at
+# under /nix this user can still change, so it refuses what is plain to see and
+# decides nothing: check_frozen_install looks again once it is root's.
+check_daemon_install() {
+  check_daemon_platform
+  check_root_access
+  if upstream_present; then
+    die "upstream Nix manages ${store} on this machine; leaving everything in place"
+  fi
+  if is_install "${root}"; then
+    die "nova-nix is installed for $(id -un) alone in ${root}; remove it with install.sh --uninstall, which keeps the store, then run this again to give the store to every user"
+  fi
+  check_system_config
+  check_build_accounts
+  case ${os} in
+    linux) plan_store_linux ;;
+  esac
+  check_acl_tools
+}
+
+# Looks again at the program, the store and the directories the daemon keeps its
+# state in, which only root can change now, as check_daemon_install did before.
+check_frozen_install() {
+  check_daemon_root
+  case ${os} in
+    linux) plan_store_linux ;;
+  esac
+  check_acl_tools
+}
+
+# Prints the SHA-256 of root's file $1, which root computes with a tool of the
+# system's.
+root_sha256() {
+  case ${os} in
+    linux) sum=$(as_root "${sha256sum}" -b "$1") ;;
+  esac || die "could not compute the SHA-256 of $1"
+  printf '%s\n' "${sum%% *}" | tr 'A-F' 'a-f'
+}
+
+# Copies the verified archive into a directory beside where the program goes,
+# which only root can enter, checks the copy against the checksum SHA256SUMS
+# lists, unpacks the copy there as root, and runs the nova-nix in it. The file in
+# this user's directory passed the checks of verify, and can be replaced before
+# root reads it; the copy cannot. Root's tar reads root's file, and the user's
+# file reaches root through stdin, so no path this user names reaches root.
+stage_program() {
+  daemon_stage=$(as_root "${mktemp}" -d "${daemon_root}.new.XXXXXX") \
+    || die "could not create a directory beside ${daemon_root}"
+  staged_archive=${daemon_stage}/.${archive}
+  as_root "${tee}" "${staged_archive}" <"${scratch}/${archive}" >/dev/null \
+    || die "could not copy ${archive} into ${daemon_stage}"
+  copied=$(root_sha256 "${staged_archive}") || exit 1
+  if [ "${copied}" != "${expected}" ]; then
+    die "the copy of ${archive} in ${daemon_stage} does not match its checksum in SHA256SUMS (expected ${expected}, got ${copied}); refusing to install it"
+  fi
+  as_root "${tar}" -xzf "${staged_archive}" -C "${daemon_stage}" --strip-components=1 --no-same-owner \
+    || die "could not unpack ${archive} into ${daemon_stage}"
+  as_root "${rm}" -f "${staged_archive}" || die "could not remove ${staged_archive}"
+  as_root "${chown}" -R -h 0:0 "${daemon_stage}" || die "could not give ${daemon_stage} to root"
+  as_root "${chmod}" -R go-w "${daemon_stage}" || die "could not remove the write bits of ${daemon_stage}"
+  as_root "${chmod}" 0755 "${daemon_stage}" || die "could not set the mode of ${daemon_stage}"
+  staged_reported=$(as_root "${daemon_stage}/bin/nova-nix" --version) \
+    || die "the nova-nix unpacked into ${daemon_stage} does not run"
+  [ "${staged_reported}" = "${reported}" ] \
+    || die "the nova-nix unpacked into ${daemon_stage} reports '${staged_reported}', not '${reported}'"
+}
+
+# Whether the install in place holds the files of the staged one.
+program_current() {
+  [ -d "${daemon_root}" ] && diff -r "${daemon_root}" "${daemon_stage}" >/dev/null 2>&1
+}
+
+# Removes what stage_program unpacked.
+discard_staged_program() {
+  if [ -n "${daemon_stage}" ]; then
+    as_root "${rm}" -rf "${daemon_stage}" || warn "could not remove the staged program in ${daemon_stage}"
+    daemon_stage=
+  fi
+}
+
+service_running() {
+  case ${os} in
+    linux) "${systemctl}" is-active --quiet "${daemon_unit_name}" ;;
+  esac
+}
+
+# Whether the service has been left stopped: it died too often to be started
+# again.
+service_failed() {
+  case ${os} in
+    linux) "${systemctl}" is-failed --quiet "${daemon_unit_name}" ;;
+  esac
+}
+
+# Prints what tells the process the service runs as from another: its id, and
+# how many times the service has been started again, since a daemon that died
+# can be given the id it had.
+service_process() {
+  case ${os} in
+    linux) "${systemctl}" show --property=MainPID --property=NRestarts "${daemon_unit_name}" | tr '\n' ' ' ;;
+  esac
+}
+
+# Stops process $1 after daemon_probe_seconds, unless this is stopped first,
+# which it is by a TERM that ends the sleep it waits on. It runs in the
+# background, as a subshell, where a trap of the installer's own is not kept.
+watch_probe() {
+  sleeper=
+  trap 'if [ -n "${sleeper}" ]; then kill "${sleeper}" 2>/dev/null; fi; exit 0' TERM
+  sleep "${daemon_probe_seconds}" &
+  sleeper=$!
+  wait "${sleeper}" || :
+  kill "$1" 2>/dev/null || :
+}
+
+# Whether the daemon answers a client: nova-nix is told to use the daemon at its
+# socket, whatever this user's environment and settings say, and asks it to add a
+# derivation that does nothing to the store, and is told where it is. The socket
+# names the store, so the derivation is the daemon's to add, and /nix/store is
+# written by root and the build users alone. The client waits for as long as the
+# daemon is silent, so it is stopped after daemon_probe_seconds, which is no
+# answer; macOS has no timeout(1), so a watch in the background does it, and
+# ends with the question on every path.
+daemon_answers() {
+  answer_file=${scratch}/probe-answer
+  "${env}" -i HOME="${HOME}" PATH="${probe_path}" NIX_USER_CONF_FILES= \
+    "${daemon_bin}/nova-nix" instantiate --store "unix://${socket}" --expr "${daemon_probe_expression}" \
+    >"${answer_file}" 2>/dev/null &
+  probe_pid=$!
+  watch_probe "${probe_pid}" >/dev/null 2>&1 &
+  watchdog_pid=$!
+  probe_status=0
+  { wait "${probe_pid}"; } 2>/dev/null || probe_status=$?
+  probe_pid=
+  kill "${watchdog_pid}" 2>/dev/null || :
+  wait "${watchdog_pid}" 2>/dev/null || :
+  watchdog_pid=
+  [ "${probe_status}" -eq 0 ] || return 1
+  answer=$(cat "${answer_file}")
+  case ${answer} in
+    "${store}"/*.drv) ;;
+    *) return 1 ;;
+  esac
+}
+
+# Stops the service, so that the program under it can be replaced, and removes
+# the socket it left, which would pass for a new daemon's.
+stop_service() {
+  case ${os} in
+    linux)
+      if [ -f "${service_file}" ]; then
+        as_root "${systemctl}" stop "${daemon_unit_name}" || die "could not stop ${daemon_unit_name}"
+      fi
+      ;;
+  esac
+}
+
+stop_daemon() {
+  if service_running; then
+    say "Stopping the daemon; the builds it is running end"
+    if [ "${previous_ours}" = yes ]; then
+      daemon_stopped=yes
+    fi
+  fi
+  stop_service
+  as_root "${rm}" -f "${socket}" || die "could not remove ${socket}"
+}
+
+# Moves the install in place aside and the staged one into its place. The
+# previous install is kept beside it until the new one is shown to run, when the
+# record says it is this installer's; a program of no such record is removed.
+swap_program() {
+  if [ -e "${daemon_root}" ] && [ "${previous_ours}" = yes ]; then
+    daemon_previous=$(as_root "${mktemp}" -d "${daemon_root}.previous.XXXXXX") \
+      || die "could not create a directory beside ${daemon_root}"
+    as_root "${mv}" "${daemon_root}" "${daemon_previous}/install" \
+      || die "could not move the install in ${daemon_root} aside"
+    daemon_aside=yes
+  elif [ -e "${daemon_root}" ]; then
+    as_root "${rm}" -rf "${daemon_root}" || die "could not remove the program in ${daemon_root}, which this installer did not install"
+  fi
+  as_root "${mv}" "${daemon_stage}" "${daemon_root}" || die "could not move nova-nix into ${daemon_root}"
+  daemon_stage=
+  daemon_swapped=yes
+}
+
+unit_content() {
+  cat <<EOF
+[Unit]
+Description=nova-nix daemon
+RequiresMountsFor=${store} ${system_state} ${daemon_root}
+StartLimitIntervalSec=${daemon_start_window_seconds}
+StartLimitBurst=${daemon_start_burst}
+
+[Service]
+ExecStart=${daemon_bin}/nova-nix daemon
+Restart=on-failure
+RestartSec=${daemon_restart_seconds}
+LimitNOFILE=${daemon_limit}
+TasksMax=${daemon_limit}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+# Whether the service's definition is the one this installer writes.
+service_current() {
+  [ -f "${service_file}" ] && unit_content | cmp -s - "${service_file}"
+}
+
+# Writes the service's definition when it is not the one already there, keeping
+# the one it replaces beside the previous install, for a run that ends early to
+# put back. It goes to root through stdin, as upstream's installer writes its
+# files.
+write_service() {
+  case ${os} in
+    linux)
+      if service_current; then
+        return 0
+      fi
+      if [ -f "${service_file}" ] && [ "${daemon_aside}" = yes ]; then
+        as_root "${cp}" -p "${service_file}" "${daemon_previous}/service" || die "could not keep the service ${service_file}"
+        daemon_service_kept=yes
+      fi
+      say "Writing the service ${service_file}"
+      unit_content | as_root "${tee}" "${service_file}" >/dev/null || die "could not write ${service_file}"
+      as_root "${chown}" 0:0 "${service_file}" || die "could not give ${service_file} to root"
+      as_root "${chmod}" 0644 "${service_file}" || die "could not set the mode of ${service_file}"
+      ;;
+  esac
+}
+
+# Clears the failed state systemd keeps for a service that died too often, which
+# stops it from starting the service again and which stays in its list of failed
+# units once the definition is gone. Only a failed service has one to clear.
+clear_service_failure() {
+  if service_failed; then
+    as_root "${systemctl}" reset-failed "${daemon_unit_name}"
+  fi
+}
+
+# Starts the service now and at boot.
+start_service() {
+  case ${os} in
+    linux)
+      as_root "${systemctl}" daemon-reload || die "could not reload systemd"
+      as_root "${systemctl}" enable "${daemon_unit_name}" || die "could not enable ${daemon_unit_name}"
+      clear_service_failure || die "could not clear the failures of ${daemon_unit_name}"
+      as_root "${systemctl}" restart "${daemon_unit_name}" || die "could not start ${daemon_unit_name}"
+      ;;
+  esac
+}
+
+# Where to look when the daemon does not come up.
+daemon_log_hint() {
+  case ${os} in
+    linux) printf 'journalctl -u %s\n' "${daemon_unit_name}" ;;
+  esac
+}
+
+# Waits for the new daemon to answer a client, and then to stay the one process
+# for a few seconds. A daemon that starts and dies is started again, and can be
+# running when looked at, with the socket it left in place, which neither shows.
+# The time is the clock's, since a question to a daemon that does not answer
+# takes daemon_probe_seconds.
+wait_for_daemon() {
+  deadline=$(($(date +%s) + daemon_wait_seconds))
+  until [ -S "${socket}" ] && service_running && daemon_answers; do
+    if service_failed; then
+      die "the service ${daemon_unit_name} failed; $(daemon_log_hint) says why"
+    fi
+    [ "$(date +%s)" -lt "${deadline}" ] \
+      || die "the daemon does not answer on ${socket} after ${daemon_wait_seconds} seconds; $(daemon_log_hint) says why"
+    sleep "${poll_seconds}"
+  done
+  settled=$(service_process)
+  sleep "${daemon_settle_seconds}"
+  if [ "$(service_process)" != "${settled}" ] || ! service_running || ! daemon_answers; then
+    die "the daemon answered and then stopped; $(daemon_log_hint) says why"
+  fi
+}
+
+# Removes the previous install, once the new one runs.
+commit_program() {
+  daemon_swapped=no
+  daemon_stopped=no
+  daemon_service_kept=no
+  if [ "${daemon_aside}" = yes ]; then
+    daemon_aside=no
+    as_root "${rm}" -rf "${daemon_previous}" || warn "could not remove the previous install in ${daemon_previous}"
+  fi
+  daemon_previous=
+}
+
+# Puts back the service definition that write_service kept.
+restore_service() {
+  as_root "${mv}" -f "${daemon_previous}/service" "${service_file}" || return 1
+  case ${os} in
+    linux) as_root "${systemctl}" daemon-reload || return 1 ;;
+  esac
+}
+
+# Undoes the program's part of a run that ended before it was committed: what
+# was staged is removed, and the install in place and its service definition go
+# back to the previous ones, which are started if they were running. A first
+# install leaves no service behind.
+roll_back_program() {
+  discard_staged_program
+  if [ "${daemon_swapped}" = yes ]; then
+    (stop_service) || :
+    as_root "${rm}" -rf "${daemon_root}" || warn "could not remove the new install in ${daemon_root}"
+    daemon_swapped=no
+    if [ "${daemon_aside}" != yes ]; then
+      (remove_service) || warn "could not remove the service ${service_file}"
+    fi
+  fi
+  if [ "${daemon_service_kept}" = yes ]; then
+    (restore_service) || warn "could not put the previous service ${service_file} back; it is in ${daemon_previous}/service"
+    daemon_service_kept=no
+  fi
+  if [ "${daemon_aside}" = yes ]; then
+    if as_root "${mv}" "${daemon_previous}/install" "${daemon_root}"; then
+      as_root "${rmdir}" "${daemon_previous}" || :
+      say "Put the previous install back in ${daemon_root}"
+    else
+      warn "the previous install is in ${daemon_previous}/install; move it back to ${daemon_root}"
+    fi
+    daemon_aside=no
+  elif [ -n "${daemon_previous}" ]; then
+    as_root "${rmdir}" "${daemon_previous}" || :
+  fi
+  daemon_previous=
+  if [ "${daemon_stopped}" = yes ]; then
+    (start_service) || warn "could not start the previous daemon again"
+    daemon_stopped=no
+  fi
+}
+
+# Stops the service, so it does not run at boot, and removes its definition.
+remove_service() {
+  case ${os} in
+    linux)
+      as_root "${systemctl}" disable --now "${daemon_unit_name}" || return 1
+      as_root "${rm}" -f "${service_file}" || return 1
+      as_root "${systemctl}" daemon-reload || return 1
+      ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
+# PATH for every user
+# ---------------------------------------------------------------------------
+#
+# The system's startup files put the program's bin/, and the bin/ of each
+# user's profile ahead of it, on every user's PATH: the files of the shells
+# that exist, and a file of this installer's own where a directory for them is.
+# A line goes in once, as in a user's files, and these files are root's.
+
+shared_rc_files='/etc/bash.bashrc /etc/bashrc /etc/zsh/zshrc /etc/zshrc'
+fish_prefixes='/etc/fish /usr/local/etc/fish /opt/homebrew/etc/fish /opt/local/etc/fish'
+own_rc_dir=/etc/profile.d
+own_rc_file=${own_rc_dir}/nova-nix.sh
+
+# Whether root alone can change directory $1 and each directory above it, a link
+# to such a directory counting as one.
+root_alone_path() {
+  walked=
+  rest=${1#/}
+  while [ -n "${rest}" ]; do
+    walked=${walked}/${rest%%/*}
+    case ${rest} in
+      */*) rest=${rest#*/} ;;
+      *) rest= ;;
+    esac
+    [ -d "${walked}" ] || return 1
+    found=$(changeable_by_others "${walked}") || return 1
+    [ -z "${found}" ] || return 1
+  done
+}
+
+# Whether root alone can change each directory on the way to directory $1 as it
+# is spelled, and each on the way to the directory it is, which are not the same
+# when a link is on the way: an account that can change the directory a link is
+# in replaces the link, and one that can change the directory above where the
+# link leads replaces that.
+root_alone_dir() {
+  root_alone_path "$1" || return 1
+  real_dir=$(cd "$1" && pwd -P) || return 1
+  [ "${real_dir}" = "$1" ] || root_alone_path "${real_dir}"
+}
+
+# Whether root may write the file $1, or make it: it is not a link, and neither
+# its directory nor any above it can be changed by an account other than root,
+# so what root writes lands in the file this names, and no one else could have
+# steered it elsewhere.
+root_alone_file() {
+  [ ! -L "$1" ] && root_alone_dir "${1%/*}"
+}
+
+# Makes the conf.d directory $1 of a fish prefix when it is missing, and fails
+# unless root alone can change it. The prefix of a package manager that runs as
+# a user, as Homebrew's is, is that user's, and root makes nothing in it.
+make_fish_dir() {
+  if [ ! -e "$1" ] && [ ! -L "$1" ]; then
+    root_alone_dir "${1%/*}" || return 1
+    as_root "${mkdir}" -m 0755 "$1" || die "could not create $1"
+  fi
+  root_alone_dir "$1"
+}
+
+# Says that root writes nothing to the file $1, which is a link or has a
+# directory on the way to it that an account other than root can change, and
+# names the lines $2 and $3 that put nova-nix on the PATH there.
+leave_startup_file() {
+  warn "root does not write $1: it is a link, or an account other than root can change a directory on the way to it; to put nova-nix on PATH there, add these lines to it"
+  printf '%s\n' "$2" "$3" >&2
+}
+
+# Adds line $2 to root's file $1, which $3 names the use of, unless it is there.
+add_system_line() {
+  if [ -f "$1" ] && grep -qxF -e "$2" "$1"; then
+    return 0
+  fi
+  append_line_as_root "$1" "$2"
+  say "Added $3 to PATH in $1"
+}
+
+add_system_lines() {
+  for rc in ${shared_rc_files}; do
+    [ -f "${rc}" ] || continue
+    if root_alone_file "${rc}"; then
+      add_system_line "${rc}" "${daemon_path_line}" nova-nix
+      add_system_line "${rc}" "${profile_path_line}" "nova-nix's profile"
+    else
+      leave_startup_file "${rc}" "${daemon_path_line}" "${profile_path_line}"
+    fi
+  done
+  if [ -d "${own_rc_dir}" ]; then
+    if root_alone_file "${own_rc_file}"; then
+      add_system_line "${own_rc_file}" "${daemon_path_line}" nova-nix
+      add_system_line "${own_rc_file}" "${profile_path_line}" "nova-nix's profile"
+    else
+      leave_startup_file "${own_rc_file}" "${daemon_path_line}" "${profile_path_line}"
+    fi
+  fi
+  for prefix in ${fish_prefixes}; do
+    [ -d "${prefix}" ] || continue
+    fish_file=${prefix}/conf.d/nova-nix.fish
+    if make_fish_dir "${prefix}/conf.d" && root_alone_file "${fish_file}"; then
+      add_system_line "${fish_file}" "${daemon_fish_line}" nova-nix
+      add_system_line "${fish_file}" "${profile_fish_line}" "nova-nix's profile"
+    else
+      leave_startup_file "${fish_file}" "${daemon_fish_line}" "${profile_fish_line}"
+    fi
+  done
+}
+
+# ---------------------------------------------------------------------------
+# The install for every user
+# ---------------------------------------------------------------------------
+
+install_daemon() {
+  if [ -n "${version}" ]; then
+    check_release_floor "${version}"
+  fi
+  check_daemon_install
+  make_scratch
+  fetch_release
+  verify
+  unpack
+  check_release_floor "${reported#nova-nix }"
+  freeze_nix "${state_converting}"
+  settle_program_leftovers
+  check_frozen_install
+  make_build_accounts
+  make_daemon_store
+  stage_program
+  if [ "${previous_ours}" = yes ] && program_current && service_current && service_running && daemon_answers; then
+    discard_staged_program
+  else
+    stop_daemon
+    swap_program
+    write_service
+    start_service
+    wait_for_daemon
+    commit_program
+    write_daemon_record "${state_installed}"
+  fi
+  add_system_lines
+  say "${reported} is installed for every user, in ${daemon_root}, and its daemon serves ${store}."
+  say "Open a new shell to use it, or run: export PATH=\"${HOME}/${profile_bin}:${daemon_bin}:\${PATH}\""
+}
+
+# ---------------------------------------------------------------------------
 # Install and uninstall
 # ---------------------------------------------------------------------------
 
@@ -1373,6 +2910,9 @@ uninstall_nova_nix() {
     die "${root} does not hold a nova-nix install; leaving it in place"
   fi
   if [ "${remove_store}" = yes ]; then
+    if daemon_present; then
+      die "the store in ${store} is the daemon's; remove it with --uninstall --daemon --remove-store"
+    fi
     if upstream_present; then
       die "upstream Nix manages ${store} on this machine; leaving everything in place"
     fi
@@ -1408,6 +2948,26 @@ main() {
   previous=
   look=
   made_uuid=
+  # What an install for every user has done to the program, which a run that
+  # ends early undoes: the staged copy, the previous install moved aside, the
+  # new one in place, the service definition it replaced kept, and the daemon
+  # stopped to make way for it.
+  daemon_stage=
+  daemon_previous=
+  daemon_aside=no
+  daemon_swapped=no
+  daemon_stopped=no
+  daemon_service_kept=no
+  # Whether the store is to be given to root, and whether any of what is is
+  # this user's, whether an ACL entry could be on it, and whether the program in
+  # place is one this installer installed.
+  convert=no
+  user_owned=no
+  acl_scan=no
+  previous_ours=no
+  # The question to the daemon in the background, and the watch that stops it.
+  probe_pid=
+  watchdog_pid=
   # From the start, so that what a run sets up, a mount to look at a volume
   # among it, is undone when the run exits or is stopped by HUP, INT, QUIT
   # or TERM. A KILL runs no trap.
@@ -1416,6 +2976,7 @@ main() {
   version=
   from=
   mode=install
+  daemon=no
   remove_store=no
   # Whether a store is left that no path shows: set by a macOS removal that
   # leaves a volume it has no record of.
@@ -1451,7 +3012,13 @@ main() {
         ;;
       --store-only)
         [ "${mode}" != uninstall ] || usage_error "--store-only and --uninstall cannot be used together"
+        [ "${daemon}" != yes ] || usage_error "--store-only and --daemon cannot be used together"
         mode=store
+        shift
+        ;;
+      --daemon)
+        [ "${mode}" != store ] || usage_error "--store-only and --daemon cannot be used together"
+        daemon=yes
         shift
         ;;
       --remove-store)
@@ -1495,10 +3062,18 @@ main() {
   if [ "$(owner_of "${HOME}")" != "$(id -u)" ]; then
     die "$(id -un) does not own HOME, ${HOME}; run the installer as the user it is for, without sudo"
   fi
-  case ${mode} in
-    install) install_nova_nix ;;
-    store) setup_store ;;
-    uninstall) uninstall_nova_nix ;;
+  case ${mode}-${daemon} in
+    install-yes) install_daemon ;;
+    install-no)
+      refuse_when_daemon_present
+      install_nova_nix
+      ;;
+    store-no)
+      refuse_when_daemon_present
+      setup_store
+      ;;
+    uninstall-yes) usage_error "--uninstall does not take --daemon yet" ;;
+    uninstall-no) uninstall_nova_nix ;;
   esac
 }
 
