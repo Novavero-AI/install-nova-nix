@@ -115,8 +115,10 @@ $NovaNixUninstallShell = 'WindowsPowerShell\v1.0\powershell.exe'
 # around it.
 $NovaNixInstallerParameters = @('Version', 'From', 'StoreOnly', 'Uninstall', 'RemoveStore')
 
-# SendMessageTimeout arguments that tell every top-level window, Explorer
-# among them, that the environment changed, skipping any that hang.
+# What a broadcast that the environment changed is made of: to every top-level
+# window (HWND_BROADCAST), the message WM_SETTINGCHANGE, sent so that a window
+# whose program is hung is skipped (SMTO_ABORTIFHUNG), and the longest wait for
+# a window that does not answer, in milliseconds.
 $HwndBroadcast = [IntPtr]0xffff
 $WmSettingChange = 0x1a
 $SmtoAbortIfHung = 0x2
@@ -715,22 +717,28 @@ function Read-UserPath {
     }
 }
 
-# Explorer, and so every program started from it, reads the user Path again
-# when told the environment changed; without that a new terminal sees the
-# change only after the next sign-in.
+# Tells every top-level window that the user's environment changed, by
+# broadcasting WM_SETTINGCHANGE naming the area that did. Explorer answers by
+# reading the user's variables from the registry again, so a program started
+# from it afterwards has the new Path; without the broadcast that comes only
+# with the next sign-in. A window that misses the message keeps the old Path,
+# which is no failure of the install, so the answers are not read.
 function Send-SettingChange {
-    if (-not ('NovaNix.NativeMethods' -as [type])) {
-        Add-Type -Namespace NovaNix -Name NativeMethods -MemberDefinition @'
-[DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-public static extern IntPtr SendMessageTimeout(
-    IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam,
-    uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+    if (-not ('NovaNix.Settings' -as [type])) {
+        Add-Type -Namespace NovaNix -Name Settings -MemberDefinition @'
+[DllImport("user32.dll", CharSet = CharSet.Unicode)]
+private static extern IntPtr SendMessageTimeout(
+    IntPtr window, uint message, UIntPtr wordParameter, string area,
+    uint flags, uint timeoutMs, out UIntPtr answer);
+
+public static void Broadcast(IntPtr window, uint message, string area, uint flags, uint timeoutMs)
+{
+    UIntPtr answer;
+    SendMessageTimeout(window, message, UIntPtr.Zero, area, flags, timeoutMs, out answer);
+}
 '@
     }
-    $result = [UIntPtr]::Zero
-    [void][NovaNix.NativeMethods]::SendMessageTimeout(
-        $HwndBroadcast, $WmSettingChange, [UIntPtr]::Zero, 'Environment',
-        $SmtoAbortIfHung, $SettingChangeTimeoutMs, [ref]$result)
+    [NovaNix.Settings]::Broadcast($HwndBroadcast, $WmSettingChange, 'Environment', $SmtoAbortIfHung, $SettingChangeTimeoutMs)
 }
 
 function Write-UserPath([string]$Value) {
