@@ -76,8 +76,8 @@ fstab=/etc/fstab
 fstab_options=rw,noauto,nobrowse,suid,owners
 synthetic_conf=/etc/synthetic.conf
 synthetic_line=nix
-daemon_label=ai.novavero.nova-nix.store
-daemon_plist=/Library/LaunchDaemons/${daemon_label}.plist
+mount_label=ai.novavero.nova-nix.store
+mount_plist=/Library/LaunchDaemons/${mount_label}.plist
 
 # System tools by absolute path. sudo on macOS keeps the caller's PATH, in
 # which a directory the user can write, such as Homebrew's, comes first, so a
@@ -923,17 +923,17 @@ mount_volume() {
   fi
 }
 
-daemon_loaded() { "${launchctl}" print "system/${daemon_label}" >/dev/null 2>&1; }
+mount_loaded() { "${launchctl}" print "system/${mount_label}" >/dev/null 2>&1; }
 
 # The LaunchDaemon that mounts volume $uuid at /nix at boot.
-daemon_content() {
+mount_content() {
   cat <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>${daemon_label}</string>
+  <string>${mount_label}</string>
   <key>RunAtLoad</key>
   <true/>
   <key>ProgramArguments</key>
@@ -949,33 +949,33 @@ daemon_content() {
 EOF
 }
 
-# Whether the installed LaunchDaemon is the one daemon_content writes for
+# Whether the installed LaunchDaemon is the one mount_content writes for
 # $uuid, so one left naming a volume since replaced is rewritten.
-daemon_current() {
-  [ -f "${daemon_plist}" ] && daemon_content | cmp -s - "${daemon_plist}"
+mount_current() {
+  [ -f "${mount_plist}" ] && mount_content | cmp -s - "${mount_plist}"
 }
 
 # The volume UUID the installed LaunchDaemon mounts.
-daemon_volume() {
-  "${plutil}" -extract ProgramArguments.4 raw -o - "${daemon_plist}"
+mount_plist_volume() {
+  "${plutil}" -extract ProgramArguments.4 raw -o - "${mount_plist}"
 }
 
 # Written after the first mount, which this script makes itself, so the
 # LaunchDaemon's own mount at load finds the volume mounted rather than
 # racing it. The plist goes to root through stdin, as upstream's does.
-setup_daemon() {
-  if ! daemon_current; then
-    if daemon_loaded; then
-      as_root "${launchctl}" bootout "system/${daemon_label}" || die "could not unload ${daemon_label}"
+setup_mount() {
+  if ! mount_current; then
+    if mount_loaded; then
+      as_root "${launchctl}" bootout "system/${mount_label}" || die "could not unload ${mount_label}"
     fi
-    say "Writing the LaunchDaemon ${daemon_plist}, which mounts ${nix_root} at boot"
-    daemon_content | as_root "${tee}" "${daemon_plist}" >/dev/null || die "could not write ${daemon_plist}"
-    as_root "${chmod}" 0644 "${daemon_plist}" || die "could not set the mode of ${daemon_plist}"
-    as_root "${chown}" root:wheel "${daemon_plist}" || die "could not give ${daemon_plist} to root"
-    daemon_current || die "${daemon_plist} does not hold what was written to it"
+    say "Writing the LaunchDaemon ${mount_plist}, which mounts ${nix_root} at boot"
+    mount_content | as_root "${tee}" "${mount_plist}" >/dev/null || die "could not write ${mount_plist}"
+    as_root "${chmod}" 0644 "${mount_plist}" || die "could not set the mode of ${mount_plist}"
+    as_root "${chown}" root:wheel "${mount_plist}" || die "could not give ${mount_plist} to root"
+    mount_current || die "${mount_plist} does not hold what was written to it"
   fi
-  if ! daemon_loaded; then
-    as_root "${launchctl}" bootstrap system "${daemon_plist}" || die "could not load ${daemon_plist}"
+  if ! mount_loaded; then
+    as_root "${launchctl}" bootstrap system "${mount_plist}" || die "could not load ${mount_plist}"
   fi
 }
 
@@ -992,7 +992,7 @@ macos_store_ready() {
     *) return 1 ;;
   esac
   is_store_volume "${uuid}" && [ "$(volume_field "${nix_root}" VolumeUUID)" = "${uuid}" ] \
-    && daemon_current && daemon_loaded
+    && mount_current && mount_loaded
 }
 
 # Prints "recorded" when this installer's fstab line or LaunchDaemon names
@@ -1000,7 +1000,7 @@ macos_store_ready() {
 volume_record() {
   if [ "${spec}" = "UUID=$1" ]; then
     echo recorded
-  elif [ -f "${daemon_plist}" ] && [ "$(daemon_volume)" = "$1" ]; then
+  elif [ -f "${mount_plist}" ] && [ "$(mount_plist_volume)" = "$1" ]; then
     echo recorded
   fi
 }
@@ -1008,16 +1008,16 @@ volume_record() {
 # Dies when another volume than the chosen one, which is empty when one is
 # to be made, is mounted at /nix or named by the LaunchDaemon, so that
 # neither is mounted over or rewritten. A LaunchDaemon naming a volume that
-# no longer exists is left for setup_daemon to write again.
+# no longer exists is left for setup_mount to write again.
 check_nix_mounts_nothing_else() {
   at_nix=$(volume_field "${nix_root}" VolumeUUID) || at_nix=
   if [ -n "${at_nix}" ] && [ "${at_nix}" != "${uuid}" ]; then
     die "the volume ${at_nix} is mounted at ${nix_root}, and it is not this installer's store; leaving it in place"
   fi
-  if [ -f "${daemon_plist}" ]; then
-    named=$(daemon_volume) || die "could not read ${daemon_plist}"
+  if [ -f "${mount_plist}" ]; then
+    named=$(mount_plist_volume) || die "could not read ${mount_plist}"
     if [ "${named}" != "${uuid}" ] && volume_field "${named}" VolumeName >/dev/null; then
-      die "${daemon_plist} mounts the volume ${named} at ${nix_root}, not this installer's store; leaving it in place"
+      die "${mount_plist} mounts the volume ${named} at ${nix_root}, not this installer's store; leaving it in place"
     fi
   fi
 }
@@ -1049,7 +1049,7 @@ setup_store_macos() {
   setup_synthetic
   setup_volume
   mount_volume
-  setup_daemon
+  setup_mount
   check_store_owner "${nix_root}"
   check_store_writable
 }
@@ -1070,10 +1070,10 @@ find_store_volume_macos() {
     UUID=*) recorded=${spec#UUID=} ;;
     *) die "${fstab} mounts ${spec} at ${nix_root}, which this installer did not create; leaving everything in place" ;;
   esac
-  if [ -f "${daemon_plist}" ]; then
-    daemon_uuid=$(daemon_volume) || die "could not read ${daemon_plist}"
-    if [ "${daemon_uuid}" != "${recorded}" ]; then
-      recorded="${recorded} ${daemon_uuid}"
+  if [ -f "${mount_plist}" ]; then
+    mount_uuid=$(mount_plist_volume) || die "could not read ${mount_plist}"
+    if [ "${mount_uuid}" != "${recorded}" ]; then
+      recorded="${recorded} ${mount_uuid}"
     fi
   fi
   uuids=
@@ -1089,12 +1089,12 @@ find_store_volume_macos() {
 
 remove_store_macos() {
   found=no
-  if daemon_loaded; then
-    as_root "${launchctl}" bootout "system/${daemon_label}" || die "could not unload ${daemon_label}"
+  if mount_loaded; then
+    as_root "${launchctl}" bootout "system/${mount_label}" || die "could not unload ${mount_label}"
   fi
-  if [ -f "${daemon_plist}" ]; then
-    as_root "${rm}" "${daemon_plist}" || die "could not remove ${daemon_plist}"
-    say "Removed ${daemon_plist}"
+  if [ -f "${mount_plist}" ]; then
+    as_root "${rm}" "${mount_plist}" || die "could not remove ${mount_plist}"
+    say "Removed ${mount_plist}"
     found=yes
   fi
   for volume in ${uuids}; do
