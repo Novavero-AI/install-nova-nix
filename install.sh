@@ -22,9 +22,12 @@ repo=Novavero-AI/nova-nix
 install_dir=.nova-nix
 nix_root=/nix
 store=/nix/store
-# Upstream Nix keeps its database under here; nova-nix refuses to build in a
-# store that database also manages.
-upstream_state=/nix/var/nix
+# The system state directory and, in it, the database upstream Nix keeps for
+# the store in /nix/store. nova-nix refuses to build in a store that database
+# manages, and looks for that file alone: nova-nix's own daemon makes the
+# directories above it for its socket.
+system_state=/nix/var/nix
+upstream_db=${system_state}/db/db.sqlite
 download_retries=3
 usage_status=2
 root_uid=0
@@ -625,7 +628,7 @@ check_store_owner() {
 # The store on Linux: /nix, owned by this user
 # ---------------------------------------------------------------------------
 
-upstream_present() { [ -e "${upstream_state}" ]; }
+upstream_present() { [ -e "${upstream_db}" ]; }
 
 upstream_warning() {
   warn "upstream Nix manages ${store} on this machine, and nova-nix does not build in a store it manages; give nova-nix a store of its own with --store DIR"

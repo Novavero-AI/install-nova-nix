@@ -1030,6 +1030,27 @@ jobs:
           sh install.sh --uninstall
           sudo rm -r /nix
 
+      # nova-nix's own daemon makes /nix/var/nix for its socket, so the
+      # directory says nothing of upstream Nix: a /nix that holds it is root's
+      # and not empty, which is refused as any such /nix is.
+      - name: A /nix/var/nix with no upstream database is not upstream's (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /nix/var/nix/daemon-socket
+          for action in install uninstall; do
+            case ${action} in
+              install) set -- --from "${RELEASE_DIR}" ;;
+              uninstall) set -- --uninstall --remove-store ;;
+            esac
+            if sh install.sh "$@" 2> refusal; then echo "${action} went ahead over a /nix holding var/nix" >&2; exit 1; fi
+            cat refusal
+            if grep -q 'upstream Nix manages' refusal; then echo "${action} took the directory for upstream's" >&2; exit 1; fi
+            grep -q 'belongs to uid 0 and is not empty' refusal
+          done
+          [ -d /nix/var/nix/daemon-socket ] || { echo "/nix changed" >&2; exit 1; }
+          sudo rm -r /nix
+
       # A /nix of root's is taken over only when it is empty; one holding
       # anything, or one that is a link, is refused and left as it was, by
       # --store-only as by an install.
