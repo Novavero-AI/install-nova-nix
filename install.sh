@@ -147,6 +147,13 @@ synthetic_conf=/etc/synthetic.conf
 synthetic_line=nix
 mount_label=ai.novavero.nova-nix.store
 mount_plist=/Library/LaunchDaemons/${mount_label}.plist
+# macOS: the LaunchDaemon that runs the daemon, the file its standard error
+# goes to, and the directory whose files add to every login shell's PATH.
+daemon_label=ai.novavero.nova-nix.daemon
+daemon_plist=/Library/LaunchDaemons/${daemon_label}.plist
+daemon_log=/var/log/nova-nix-daemon.log
+paths_dir=/etc/paths.d
+paths_file=${paths_dir}/nova-nix
 
 # System tools by absolute path. sudo on macOS keeps the caller's PATH, in
 # which a directory the user can write, such as Homebrew's, comes first, so a
@@ -171,6 +178,9 @@ root_probe=/usr/bin/true
 diskutil=/usr/sbin/diskutil
 launchctl=/bin/launchctl
 plutil=/usr/bin/plutil
+dscl=/usr/bin/dscl
+shasum=/usr/bin/shasum
+dseditgroup=/usr/sbin/dseditgroup
 vifs=/usr/sbin/vifs
 fdesetup=/usr/bin/fdesetup
 apfs_util=/System/Library/Filesystems/apfs.fs/Contents/Resources/apfs.util
@@ -293,6 +303,10 @@ detect_platform() {
       chown=/usr/sbin/chown
       stat_flag=-f
       private_group=
+      build_gid=350
+      build_first_uid=351
+      build_user_prefix=_nixbld
+      service_file=${daemon_plist}
       ;;
   esac
   # The ids on either side of the build users', which find compares with.
@@ -996,7 +1010,11 @@ check_volume_owner() {
   if [ "$(volume_field "$1" GlobalPermissionsEnabled)" != true ]; then
     die "ownership is off on the volume $1, so whose store it holds cannot be told; leaving it in place"
   fi
-  check_store_owner "${mounted}" "${2:-}" "$1"
+  if [ "${daemon}" = yes ]; then
+    check_daemon_store "${mounted}" "${2:-}" "$1"
+  else
+    check_store_owner "${mounted}" "${2:-}" "$1"
+  fi
   if [ -n "${look}" ]; then
     as_root "${diskutil}" unmount "${look}" >&2 || die "could not unmount ${look}"
     as_root "${rmdir}" "${look}" || warn "could not remove ${look}"
@@ -1004,8 +1022,9 @@ check_volume_owner() {
   fi
 }
 
-# Mounts the volume at /nix and gives its root to this user when this run
-# made it or check_volume_owner found it unclaimed.
+# Mounts the volume at /nix and gives its root to store_owner, this user or root
+# for the daemon, when this run made it or check_volume_owner found it
+# unclaimed.
 mount_volume() {
   if [ "$(volume_field "${nix_root}" VolumeUUID)" != "${uuid}" ]; then
     elsewhere=$(volume_field "${uuid}" MountPoint) || elsewhere=
@@ -1019,7 +1038,7 @@ mount_volume() {
     as_root "${diskutil}" enableOwnership "${nix_root}" >&2 || die "could not turn on ownership for ${nix_root}"
   fi
   if [ "${created}" = yes ] || [ "${claim}" = yes ]; then
-    as_root "${chown}" "$(id -u):$(id -g)" "${nix_root}" || die "could not give ${nix_root} to $(id -un)"
+    as_root "${chown}" "${store_owner}" "${nix_root}" || die "could not give ${nix_root} to ${store_owner_name}"
   fi
 }
 
@@ -1079,20 +1098,26 @@ setup_mount() {
   fi
 }
 
-# Whether /nix is as an earlier run set it up: this installer's volume,
-# mounted there, with the LaunchDaemon that mounts it at boot naming it. A
-# run that stopped partway, or a volume made again since, leaves something
-# the setup steps finish, each skipping what is done.
-macos_store_ready() {
-  if [ ! -d "${nix_root}" ] || [ ! -w "${nix_root}" ]; then
-    return 1
-  fi
+# Whether the store's volume is recorded in fstab, mounted at /nix, and mounted
+# there again at boot. Sets uuid to the volume's.
+macos_volume_in_place() {
   case ${spec} in
     UUID=*) uuid=${spec#UUID=} ;;
     *) return 1 ;;
   esac
   is_store_volume "${uuid}" && [ "$(volume_field "${nix_root}" VolumeUUID)" = "${uuid}" ] \
     && mount_current && mount_loaded
+}
+
+# Whether /nix is as an earlier run set it up for this user: writable by them, on
+# this installer's volume, mounted there, with the LaunchDaemon that mounts it
+# at boot naming it. A run that stopped partway, or a volume made again since,
+# leaves something the setup steps finish, each skipping what is done.
+macos_store_ready() {
+  if [ ! -d "${nix_root}" ] || [ ! -w "${nix_root}" ]; then
+    return 1
+  fi
+  macos_volume_in_place
 }
 
 # Prints "recorded" when this installer's fstab line or LaunchDaemon names
@@ -1122,23 +1147,45 @@ check_nix_mounts_nothing_else() {
   fi
 }
 
-setup_store_macos() {
+# Decides what the store needs on macOS and refuses what cannot go on, changing
+# nothing but a mount for a moment to look at a volume. Sets store_plan to
+# "kept" when /nix is set up and is used as it is, and to "setup" when the
+# steps of apply_store_macos are to run, each skipping what is done.
+plan_store_macos() {
   if [ -L "${nix_root}" ]; then
     die "${nix_root} is a symbolic link; remove it, and any line for it in ${synthetic_conf}, restart, then run this again"
   fi
+  if [ "${daemon}" = yes ]; then
+    store_owner=${root_uid}:${root_uid}
+    store_owner_name=root
+  else
+    store_owner=$(id -u):$(id -g)
+    store_owner_name=$(id -un)
+  fi
   container=$(volume_field / APFSContainerReference) || die "could not find the APFS container of /"
   spec=$(fstab_nix_spec)
-  # A /nix set up some other way, with no line in fstab, is used as it is.
-  if [ -z "${spec}" ] && [ -d "${nix_root}" ] && [ -w "${nix_root}" ]; then
-    check_store_owner "${nix_root}"
-    check_store_writable
-    return 0
+  store_plan=kept
+  if [ "${daemon}" = yes ]; then
+    # The daemon's store is always on the volume this installer records, so a
+    # /nix set up some other way is not taken for it.
+    if macos_volume_in_place; then
+      check_volume_owner "${uuid}" recorded
+      return 0
+    fi
+  else
+    # A /nix set up some other way, with no line in fstab, is used as it is.
+    if [ -z "${spec}" ] && [ -d "${nix_root}" ] && [ -w "${nix_root}" ]; then
+      check_store_owner "${nix_root}"
+      check_store_writable
+      return 0
+    fi
+    if macos_store_ready; then
+      check_store_owner "${nix_root}"
+      check_store_writable
+      return 0
+    fi
   fi
-  if macos_store_ready; then
-    check_store_owner "${nix_root}"
-    check_store_writable
-    return 0
-  fi
+  store_plan=setup
   say "Setting up ${nix_root} on an APFS volume of its own; this needs root"
   choose_volume
   check_nix_mounts_nothing_else
@@ -1146,12 +1193,25 @@ setup_store_macos() {
   if [ -n "${uuid}" ]; then
     check_volume_owner "${uuid}" "$(volume_record "${uuid}")"
   fi
+}
+
+apply_store_macos() {
+  if [ "${store_plan}" != setup ]; then
+    return 0
+  fi
   setup_synthetic
   setup_volume
   mount_volume
   setup_mount
-  check_store_owner "${nix_root}"
-  check_store_writable
+  if [ "${daemon}" != yes ]; then
+    check_store_owner "${nix_root}"
+    check_store_writable
+  fi
+}
+
+setup_store_macos() {
+  plan_store_macos
+  apply_store_macos
 }
 
 # Sets uuids to the volumes this installer recorded for /nix, in its fstab
@@ -1502,7 +1562,10 @@ check_daemon_platform() {
         die "SELinux is enforcing on this machine, and the install writes no policy for the daemon; set it to permissive, or install nova-nix for one user"
       fi
       ;;
-    macos) die "the install for every user is not available on macOS yet" ;;
+    macos)
+      [ -x "${dscl}" ] && [ -x "${dseditgroup}" ] \
+        || die "the install needs ${dscl} and ${dseditgroup}, which this machine does not have"
+      ;;
   esac
 }
 
@@ -1541,9 +1604,21 @@ is_build_user_name() {
   [ "${build_number}" -le "${build_user_count}" ]
 }
 
+# Prints attribute $3 of the record $2 of kind $1, Users or Groups, in macOS's
+# local directory, or fails when there is none.
+dscl_value() {
+  "${dscl}" -plist . -read "/$1/$2" "$3" 2>/dev/null | "${plutil}" -extract "dsAttrTypeStandard:$3.0" raw -o - - 2>/dev/null
+}
+
+# Prints the name of the record of kind $1 whose attribute $2 is $3, or nothing.
+dscl_search() {
+  "${dscl}" . -search "/$1" "$2" "$3" 2>/dev/null | awk -F'\t' 'NF >= 2 { print $1; exit }'
+}
+
 # Sets account_name, account_uid, account_gid and account_note to what the user
 # database holds for the account named or numbered $1, and leaves account_name
-# empty when it holds none.
+# empty when it holds none. On macOS the note is the real name, and an account
+# whose record is partly made has no id or no group.
 read_account() {
   account_name=
   account_uid=
@@ -1555,6 +1630,19 @@ read_account() {
       IFS=: read -r account_name _ account_uid account_gid account_note _ <<EOF
 ${entry}
 EOF
+      ;;
+    macos)
+      case $1 in
+        '' | *[!0-9]*)
+          if "${dscl}" . -read "/Users/$1" RecordName >/dev/null 2>&1; then
+            account_name=$1
+            account_uid=$(dscl_value Users "$1" UniqueID) || account_uid=
+            account_gid=$(dscl_value Users "$1" PrimaryGroupID) || account_gid=
+            account_note=$(dscl_value Users "$1" RealName) || account_note=
+          fi
+          ;;
+        *) account_name=$(dscl_search Users UniqueID "$1") || account_name= ;;
+      esac
       ;;
   esac
 }
@@ -1573,6 +1661,18 @@ read_group() {
 ${entry}
 EOF
       group_members=$(printf '%s' "${members}" | tr ',' ' ')
+      ;;
+    macos)
+      case $1 in
+        '' | *[!0-9]*)
+          if "${dscl}" . -read "/Groups/$1" RecordName >/dev/null 2>&1; then
+            group_name=$1
+            group_gid=$(dscl_value Groups "$1" PrimaryGroupID) || group_gid=
+            group_members=$("${dscl}" . -read "/Groups/$1" GroupMembership 2>/dev/null | sed -n 's/^GroupMembership: *//p') || group_members=
+          fi
+          ;;
+        *) group_name=$(dscl_search Groups PrimaryGroupID "$1") || group_name= ;;
+      esac
       ;;
   esac
 }
@@ -1598,7 +1698,9 @@ check_build_group() {
 }
 
 # Whether the account read last is the build user numbered $1 as this installer
-# makes it.
+# makes it. On macOS the record is made an attribute at a time, the note first,
+# so one that holds the note and lacks an id or a group is this installer's,
+# unfinished.
 account_is_ours() {
   case ${os} in
     linux)
@@ -1606,8 +1708,17 @@ account_is_ours() {
         && [ "${account_uid}" = "$(build_user_uid "$1")" ] \
         && [ "${account_gid}" = "${build_gid}" ]
       ;;
+    macos)
+      [ "${account_note}" = "$(build_user_note "$1")" ] \
+        && { [ -z "${account_uid}" ] || [ "${account_uid}" = "$(build_user_uid "$1")" ]; } \
+        && { [ -z "${account_gid}" ] || [ "${account_gid}" = "${build_gid}" ]; }
+      ;;
   esac
 }
+
+# Whether the account read last lacks an id or a group, as a record left
+# unfinished does.
+account_incomplete() { [ -z "${account_uid}" ] || [ -z "${account_gid}" ]; }
 
 # Dies unless the build user numbered $1 is absent, with its uid free, or this
 # installer's, and sets account_name to its name when it is there.
@@ -1641,11 +1752,19 @@ create_build_group() {
       as_root "${groupadd}" --system --gid "${build_gid}" "${build_group}" \
         || die "could not make the group ${build_group}"
       ;;
+    macos)
+      as_root "${dseditgroup}" -o create -r 'nova-nix build users' -i "${build_gid}" "${build_group}" \
+        || die "could not make the group ${build_group}"
+      ;;
   esac
 }
 
-# Makes build user $1, a member of the group, with no home, no shell to log in
-# with and no password.
+# Makes build user $1, with no home, no shell to log in with and no password.
+# On Linux it is made a member of the group, as the group lists it, and
+# listed says so. On macOS its record is made an attribute at a time: the note
+# first, which marks it as this installer's if the run stops before the rest, and
+# the ids last, so that a record that has them is whole. Making it again sets
+# each attribute again.
 create_build_user() {
   case ${os} in
     linux)
@@ -1654,6 +1773,15 @@ create_build_user() {
         --shell /sbin/nologin --comment "$(build_user_note "$1")" --password '!' \
         "$(build_user_name "$1")" \
         || die "could not make the build user $(build_user_name "$1")"
+      listed="${listed} $(build_user_name "$1")"
+      ;;
+    macos)
+      record=/Users/$(build_user_name "$1")
+      for attribute_value in "RealName:$(build_user_note "$1")" IsHidden:1 NFSHomeDirectory:/var/empty \
+        UserShell:/sbin/nologin "PrimaryGroupID:${build_gid}" "UniqueID:$(build_user_uid "$1")"; do
+        as_root "${dscl}" . -create "${record}" "${attribute_value%%:*}" "${attribute_value#*:}" \
+          || die "could not make the build user $(build_user_name "$1")"
+      done
       ;;
   esac
 }
@@ -1663,6 +1791,10 @@ add_to_build_group() {
   case ${os} in
     linux)
       as_root "${usermod}" --append --groups "${build_group}" "$1" \
+        || die "could not add $1 to the group ${build_group}"
+      ;;
+    macos)
+      as_root "${dseditgroup}" -o edit -t user -a "$1" "${build_group}" \
         || die "could not add $1 to the group ${build_group}"
       ;;
   esac
@@ -1682,14 +1814,13 @@ make_build_accounts() {
   number=1
   while [ "${number}" -le "${build_user_count}" ]; do
     check_build_user "${number}"
-    if [ -z "${account_name}" ]; then
+    if [ -z "${account_name}" ] || account_incomplete; then
       create_build_user "${number}"
-    else
-      case " ${listed} " in
-        *" ${account_name} "*) ;;
-        *) add_to_build_group "${account_name}" ;;
-      esac
     fi
+    case " ${listed} " in
+      *" $(build_user_name "${number}") "*) ;;
+      *) add_to_build_group "$(build_user_name "${number}")" ;;
+    esac
     number=$((number + 1))
   done
 }
@@ -2061,6 +2192,14 @@ first_acl() {
       fi
       printf '%s\n' "${acl_listing}" | sed -n 's/^# file: //p' | head -n 1
       ;;
+    macos)
+      if [ "${2:-}" = tree ]; then
+        acl_listing=$(as_root "${find}" "$1" -acl -print -quit) || die "could not read the ACL entries of $1"
+      else
+        acl_listing=$(as_root "${find}" "$1" -prune -acl -print -quit) || die "could not read the ACL entries of $1"
+      fi
+      printf '%s\n' "${acl_listing}"
+      ;;
   esac
 }
 
@@ -2071,6 +2210,7 @@ first_acl() {
 clear_acls() {
   case ${os} in
     linux) as_root "${setfacl}" -b "$1" ;;
+    macos) as_root "${chmod}" -N "$1" ;;
   esac
 }
 
@@ -2079,6 +2219,7 @@ clear_acls() {
 clear_acls_below() {
   case ${os} in
     linux) as_root "${setfacl}" -R -P -b "$1" ;;
+    macos) as_root "${chmod}" -R -P -N "$1" ;;
   esac
 }
 
@@ -2391,6 +2532,7 @@ check_daemon_install() {
   check_build_accounts
   case ${os} in
     linux) plan_store_linux ;;
+    macos) plan_store_macos ;;
   esac
   check_acl_tools
 }
@@ -2401,6 +2543,7 @@ check_frozen_install() {
   check_daemon_root
   case ${os} in
     linux) plan_store_linux ;;
+    macos) check_daemon_store "${nix_root}" recorded "${uuid}" ;;
   esac
   check_acl_tools
 }
@@ -2410,6 +2553,7 @@ check_frozen_install() {
 root_sha256() {
   case ${os} in
     linux) sum=$(as_root "${sha256sum}" -b "$1") ;;
+    macos) sum=$(as_root "${shasum}" -a 256 -b "$1") ;;
   esac || die "could not compute the SHA-256 of $1"
   printf '%s\n' "${sum%% *}" | tr 'A-F' 'a-f'
 }
@@ -2455,9 +2599,23 @@ discard_staged_program() {
   fi
 }
 
+# Whether the LaunchDaemon that runs the daemon is loaded. launchd answers a
+# question about a service of the system domain to any user.
+daemon_loaded() { "${launchctl}" print "system/${daemon_label}" >/dev/null 2>&1; }
+
 service_running() {
   case ${os} in
     linux) "${systemctl}" is-active --quiet "${daemon_unit_name}" ;;
+    macos) "${launchctl}" print "system/${daemon_label}" 2>/dev/null | grep -q 'state = running' ;;
+  esac
+}
+
+# Whether the service is enabled, so that it starts at boot, which `launchctl
+# disable` and `systemctl disable` both undo.
+service_enabled() {
+  case ${os} in
+    linux) "${systemctl}" is-enabled --quiet "${daemon_unit_name}" ;;
+    macos) ! "${launchctl}" print-disabled system | grep -q "\"${daemon_label}\" => disabled" ;;
   esac
 }
 
@@ -2466,6 +2624,7 @@ service_running() {
 service_failed() {
   case ${os} in
     linux) "${systemctl}" is-failed --quiet "${daemon_unit_name}" ;;
+    macos) return 1 ;;
   esac
 }
 
@@ -2475,6 +2634,7 @@ service_failed() {
 service_process() {
   case ${os} in
     linux) "${systemctl}" show --property=MainPID --property=NRestarts "${daemon_unit_name}" | tr '\n' ' ' ;;
+    macos) "${launchctl}" print "system/${daemon_label}" 2>/dev/null | awk '$1 == "pid" || $1 == "runs" { print $1 $3 }' | tr '\n' ' ' ;;
   esac
 }
 
@@ -2520,6 +2680,17 @@ daemon_answers() {
   esac
 }
 
+# Waits for the LaunchDaemon to be gone from launchd, which unloads it after
+# bootout has answered, and a bootstrap before that fails.
+wait_until_unloaded() {
+  waited=0
+  while daemon_loaded; do
+    [ "${waited}" -lt "${daemon_wait_seconds}" ] || die "${daemon_label} is still loaded after ${daemon_wait_seconds} seconds"
+    sleep "${poll_seconds}"
+    waited=$((waited + poll_seconds))
+  done
+}
+
 # Stops the service, so that the program under it can be replaced, and removes
 # the socket it left, which would pass for a new daemon's.
 stop_service() {
@@ -2527,6 +2698,12 @@ stop_service() {
     linux)
       if [ -f "${service_file}" ]; then
         as_root "${systemctl}" stop "${daemon_unit_name}" || die "could not stop ${daemon_unit_name}"
+      fi
+      ;;
+    macos)
+      if daemon_loaded; then
+        as_root "${launchctl}" bootout "system/${daemon_label}" || die "could not unload ${daemon_label}"
+        wait_until_unloaded
       fi
       ;;
   esac
@@ -2581,9 +2758,49 @@ WantedBy=multi-user.target
 EOF
 }
 
+# The LaunchDaemon that runs the daemon, once the volume is there to run it
+# from, and logs what it writes to its standard error.
+plist_content() {
+  cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${daemon_label}</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>/bin/wait4path ${daemon_bin}/nova-nix &amp;&amp; exec ${daemon_bin}/nova-nix daemon</string>
+  </array>
+  <key>StandardErrorPath</key>
+  <string>${daemon_log}</string>
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>${daemon_limit}</integer>
+  </dict>
+</dict>
+</plist>
+EOF
+}
+
+# What the service's definition holds on this system.
+service_content() {
+  case ${os} in
+    linux) unit_content ;;
+    macos) plist_content ;;
+  esac
+}
+
 # Whether the service's definition is the one this installer writes.
 service_current() {
-  [ -f "${service_file}" ] && unit_content | cmp -s - "${service_file}"
+  [ -f "${service_file}" ] && service_content | cmp -s - "${service_file}"
 }
 
 # Writes the service's definition when it is not the one already there, keeping
@@ -2591,20 +2808,27 @@ service_current() {
 # put back. It goes to root through stdin, as upstream's installer writes its
 # files.
 write_service() {
+  if service_current; then
+    return 0
+  fi
+  if [ -f "${service_file}" ] && [ "${daemon_aside}" = yes ]; then
+    as_root "${cp}" -p "${service_file}" "${daemon_previous}/service" || die "could not keep the service ${service_file}"
+    daemon_service_kept=yes
+  fi
+  say "Writing the service ${service_file}"
+  service_content | as_root "${tee}" "${service_file}" >/dev/null || die "could not write ${service_file}"
+  as_root "${chown}" 0:0 "${service_file}" || die "could not give ${service_file} to root"
+  as_root "${chmod}" 0644 "${service_file}" || die "could not set the mode of ${service_file}"
   case ${os} in
-    linux)
-      if service_current; then
-        return 0
-      fi
-      if [ -f "${service_file}" ] && [ "${daemon_aside}" = yes ]; then
-        as_root "${cp}" -p "${service_file}" "${daemon_previous}/service" || die "could not keep the service ${service_file}"
-        daemon_service_kept=yes
-      fi
-      say "Writing the service ${service_file}"
-      unit_content | as_root "${tee}" "${service_file}" >/dev/null || die "could not write ${service_file}"
-      as_root "${chown}" 0:0 "${service_file}" || die "could not give ${service_file} to root"
-      as_root "${chmod}" 0644 "${service_file}" || die "could not set the mode of ${service_file}"
-      ;;
+    macos) "${plutil}" -lint "${service_file}" >/dev/null || die "${service_file} is not a property list launchd can read" ;;
+  esac
+}
+
+# Enables the service, so that it starts at boot.
+enable_service() {
+  case ${os} in
+    linux) as_root "${systemctl}" enable "${daemon_unit_name}" || die "could not enable ${daemon_unit_name}" ;;
+    macos) as_root "${launchctl}" enable "system/${daemon_label}" || die "could not enable ${daemon_label}" ;;
   esac
 }
 
@@ -2622,9 +2846,16 @@ start_service() {
   case ${os} in
     linux)
       as_root "${systemctl}" daemon-reload || die "could not reload systemd"
-      as_root "${systemctl}" enable "${daemon_unit_name}" || die "could not enable ${daemon_unit_name}"
+      enable_service
       clear_service_failure || die "could not clear the failures of ${daemon_unit_name}"
       as_root "${systemctl}" restart "${daemon_unit_name}" || die "could not start ${daemon_unit_name}"
+      ;;
+    macos)
+      # A service that was disabled is not loaded until it is enabled.
+      if ! service_enabled; then
+        enable_service
+      fi
+      as_root "${launchctl}" bootstrap system "${service_file}" || die "could not load ${service_file}"
       ;;
   esac
 }
@@ -2633,6 +2864,7 @@ start_service() {
 daemon_log_hint() {
   case ${os} in
     linux) printf 'journalctl -u %s\n' "${daemon_unit_name}" ;;
+    macos) printf '%s\n' "${daemon_log}" ;;
   esac
 }
 
@@ -2714,13 +2946,22 @@ roll_back_program() {
   fi
 }
 
-# Stops the service, so it does not run at boot, and removes its definition.
+# Stops the service, so it does not run at boot, and removes its definition. On
+# macOS it waits for launchd to unload the service, which follows bootout, as
+# stop_service does.
 remove_service() {
   case ${os} in
     linux)
       as_root "${systemctl}" disable --now "${daemon_unit_name}" || return 1
       as_root "${rm}" -f "${service_file}" || return 1
       as_root "${systemctl}" daemon-reload || return 1
+      ;;
+    macos)
+      if daemon_loaded; then
+        as_root "${launchctl}" bootout "system/${daemon_label}" || return 1
+        (wait_until_unloaded) || return 1
+      fi
+      as_root "${rm}" -f "${service_file}" || return 1
       ;;
   esac
 }
@@ -2803,7 +3044,31 @@ add_system_line() {
   say "Added $3 to PATH in $1"
 }
 
+# Puts the program's bin/ on the PATH that macOS's login shells build from the
+# files in /etc/paths.d, which holds a path to a line and no comment. A file of
+# that name that holds anything else is not this installer's, and is left, and so
+# is one root does not write, as it is for the startup files.
+add_paths_file() {
+  if ! root_alone_file "${paths_file}"; then
+    warn "root does not write ${paths_file}: it is a link, or an account other than root can change a directory on the way to it; to put nova-nix on PATH, add the line ${daemon_bin} to a file in ${paths_dir}"
+    return 0
+  fi
+  if [ -f "${paths_file}" ]; then
+    if [ "$(cat "${paths_file}")" != "${daemon_bin}" ]; then
+      warn "${paths_file} holds more than this installer writes, so it is left in place; to put nova-nix on PATH, add the line ${daemon_bin} to a file in ${paths_dir}"
+    fi
+    return 0
+  fi
+  printf '%s\n' "${daemon_bin}" | as_root "${tee}" "${paths_file}" >/dev/null || die "could not write ${paths_file}"
+  as_root "${chown}" 0:0 "${paths_file}" || die "could not give ${paths_file} to root"
+  as_root "${chmod}" 0644 "${paths_file}" || die "could not set the mode of ${paths_file}"
+  say "Added nova-nix to PATH in ${paths_file}"
+}
+
 add_system_lines() {
+  case ${os} in
+    macos) add_paths_file ;;
+  esac
   for rc in ${shared_rc_files}; do
     [ -f "${rc}" ] || continue
     if root_alone_file "${rc}"; then
@@ -2847,6 +3112,9 @@ install_daemon() {
   verify
   unpack
   check_release_floor "${reported#nova-nix }"
+  case ${os} in
+    macos) apply_store_macos ;;
+  esac
   freeze_nix "${state_converting}"
   settle_program_leftovers
   check_frozen_install
@@ -2855,6 +3123,9 @@ install_daemon() {
   stage_program
   if [ "${previous_ours}" = yes ] && program_current && service_current && service_running && daemon_answers; then
     discard_staged_program
+    if ! service_enabled; then
+      enable_service
+    fi
   else
     stop_daemon
     swap_program
