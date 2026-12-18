@@ -78,6 +78,19 @@ other users nothing, and the installer accepts it.
 Where upstream Nix already manages `/nix/store`, the installer leaves it alone,
 and nova-nix needs a store of its own through `--store`.
 
+### For every user
+
+On Linux and macOS, the daemon flag installs nova-nix for every user of the
+machine and starts nova-nix's daemon, which builds for them and serves them
+the store:
+
+```sh
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.sh | sh -s -- --daemon
+```
+
+[Install nova-nix for every user](https://github.com/Novavero-AI/install-nova-nix/blob/main/docs/guides/multi-user.md)
+covers what it sets up, upgrading, and moving from an install for one user.
+
 ### Versions and upgrades
 
 Arguments go after the script block on Windows, or after `sh -s --`:
@@ -92,6 +105,7 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero
 
 | `install.sh` | `install.ps1` | Does |
 | --- | --- | --- |
+| `--daemon` | Not on Windows | Installs nova-nix for every user of the machine: makes the build users, gives the store to nova-nix's daemon, and starts the daemon now and at boot. With uninstall, removes that install. Not with the store-only flag. |
 | `--version VERSION` | `-Version VERSION` | Installs this release rather than the latest. |
 | `--from DIR` | `-From DIR` | Installs the archive in `DIR`, checked against `DIR`'s `SHA256SUMS`, rather than downloading it. |
 | `--store-only` | `-StoreOnly` | Sets up the store and installs nothing. |
@@ -132,6 +146,16 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero
 Leave out the remove-store flag to keep the store. Removing the store also
 removes your profiles and what nova-nix recorded of its fetches and downloads;
 while the store stays, so do they.
+
+An install for every user is removed with the daemon flag added, and the
+uninstall flag alone leaves it:
+
+```sh
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.sh | sh -s -- --uninstall --daemon
+```
+
+The store goes to the user who runs it, or is removed with the remove-store
+flag.
 
 A `result` link that a build left in a folder leads into the store. On Windows
 remove it with `cmd /c rmdir result`: Windows PowerShell's `Remove-Item` offers
@@ -200,6 +224,9 @@ The archive unpacks to a single directory holding `bin/`, `share/`, on Linux
   evaluate, and `nova-nix/develop/get-env.sh`, the script `nova-nix develop` and
   `print-dev-env` run to capture a derivation's build environment.
 - `libexec/`, on Linux: the shell a sandboxed build runs as `/bin/sh`.
+
+An install for every user puts the same directory in `/nix/var/nova-nix`, where
+only root can change it, and its `bin/` on every user's `PATH`.
 
 ## Checksums
 
