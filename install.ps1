@@ -1153,15 +1153,52 @@ function Restore-PreviousInstall([string]$Previous, [bool]$Moved) {
 }
 
 # ---------------------------------------------------------------------------
-# The user Path
+# The Path
 # ---------------------------------------------------------------------------
 
-# The user Path as the registry holds it, with %VARIABLE% references left
+# The key that holds the machine Path, which a program starts from before it
+# adds the user's. A 32-bit process is redirected to a 32-bit view of the
+# registry, so the 64-bit view is asked for.
+$NovaNixMachineEnvironmentKey = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+
+# The 64-bit view of the machine's registry hive, which a 32-bit process is
+# redirected away from. The caller closes it.
+function Open-MachineHive {
+    return [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+}
+
+# The key that holds the Path of a scope, User or Machine, open for reading, or
+# for writing when it is created if the scope has none: $null where there is
+# no key to read. The caller closes it.
+function Open-PathKey([ValidateSet('User', 'Machine')][string]$Scope, [switch]$Writable) {
+    if ($Scope -eq 'User') {
+        if ($Writable) {
+            return [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+        }
+        return [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
+    }
+    $machine = Open-MachineHive
+    try {
+        return $machine.OpenSubKey($NovaNixMachineEnvironmentKey, [bool]$Writable)
+    } finally {
+        $machine.Close()
+    }
+}
+
+# What a scope's Path is called in what the installer says.
+function Get-PathName([string]$Scope) {
+    if ($Scope -eq 'User') {
+        return 'your user Path'
+    }
+    return 'the machine Path'
+}
+
+# The Path of a scope as the registry holds it, with %VARIABLE% references left
 # unexpanded so that writing it back keeps them. Reading it through
 # [Environment]::GetEnvironmentVariable would expand them, and writing it
 # through SetEnvironmentVariable would store it as a plain string.
-function Read-UserPath {
-    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
+function Read-Path([string]$Scope) {
+    $key = Open-PathKey -Scope $Scope
     if ($null -eq $key) {
         return ''
     }
@@ -1172,12 +1209,12 @@ function Read-UserPath {
     }
 }
 
-# Tells every top-level window that the user's environment changed, by
-# broadcasting WM_SETTINGCHANGE naming the area that did. Explorer answers by
-# reading the user's variables from the registry again, so a program started
-# from it afterwards has the new Path; without the broadcast that comes only
-# with the next sign-in. A window that misses the message keeps the old Path,
-# which is no failure of the install, so the answers are not read.
+# Tells every top-level window that the environment changed, by broadcasting
+# WM_SETTINGCHANGE naming the area that did. Explorer answers by reading the
+# variables from the registry again, so a program started from it afterwards has
+# the new Path; without the broadcast that comes only with the next sign-in. A
+# window that misses the message keeps the old Path, which is no failure of the
+# install, so the answers are not read.
 function Send-SettingChange {
     if (-not ('NovaNix.Settings' -as [type])) {
         Add-Type -Namespace NovaNix -Name Settings -MemberDefinition @'
@@ -1196,8 +1233,8 @@ public static void Broadcast(IntPtr window, uint message, string area, uint flag
     [NovaNix.Settings]::Broadcast($HwndBroadcast, $WmSettingChange, 'Environment', $SmtoAbortIfHung, $SettingChangeTimeoutMs)
 }
 
-function Write-UserPath([string]$Value) {
-    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+function Write-Path([string]$Scope, [string]$Value) {
+    $key = Open-PathKey -Scope $Scope -Writable
     try {
         if ($Value) {
             $key.SetValue('Path', $Value, [Microsoft.Win32.RegistryValueKind]::ExpandString)
@@ -1210,42 +1247,53 @@ function Write-UserPath([string]$Value) {
     Send-SettingChange
 }
 
-# Puts the directory first in the user Path, as given, and in this session's,
-# with any %VARIABLE% in it expanded, unless it is there already: in the user
-# Path, an entry that names it once both are expanded. The rest of the user
-# Path is kept as it is.
-function Add-UserPath([string]$Directory) {
-    $current = Read-UserPath
+# Puts the directory in the Path of a scope, as given, first or last, and in
+# this session's, first, with any %VARIABLE% in it expanded, unless it is there
+# already: in the scope's Path, an entry that names it once both are expanded.
+# The rest of the Path is kept as it is.
+function Add-PathEntry([string]$Scope, [string]$Directory, [ValidateSet('First', 'Last')][string]$Position) {
+    $name = Get-PathName $Scope
+    $current = Read-Path $Scope
     $expanded = [Environment]::ExpandEnvironmentVariables($Directory)
     $listed = @($current -split ';' | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_) })
     if (Test-PathInList -Path $expanded -List $listed) {
-        Write-Step "$Directory is already in your user Path"
+        Write-Step "$Directory is already in $name"
     } else {
-        $updated = if ($current) { "$Directory;$current" } else { $Directory }
-        Write-UserPath $updated
-        Write-Step "Added $Directory to your user Path"
+        if (-not $current) {
+            $updated = $Directory
+        } elseif ($Position -eq 'First') {
+            $updated = "$Directory;$current"
+        } else {
+            $updated = "$current;$Directory"
+        }
+        Write-Path $Scope $updated
+        Write-Step "Added $Directory to $name"
     }
     if (-not (Test-PathInList -Path $expanded -List @($env:Path -split ';'))) {
-        $env:Path = "$expanded;$env:Path"
+        $env:Path = if ($Position -eq 'First') { "$expanded;$env:Path" } else { "$env:Path;$expanded" }
     }
 }
 
-# Takes the entries the installer added out of the user Path, each as it was
-# given, and out of this session's, expanded. The rest is kept as it is.
-function Remove-UserPath {
+# Takes the entries the installer added out of the Path of a scope, each as it
+# was given, and out of this session's, expanded. The rest is kept as it is.
+function Remove-PathEntry {
     [CmdletBinding(SupportsShouldProcess)]
-    param([Parameter(Mandatory)][string[]]$Directories)
+    param(
+        [Parameter(Mandatory)][ValidateSet('User', 'Machine')][string]$Scope,
+        [Parameter(Mandatory)][string[]]$Directories
+    )
 
-    if (-not $PSCmdlet.ShouldProcess(($Directories -join ';'), 'Remove from the user Path')) {
+    $name = Get-PathName $Scope
+    if (-not $PSCmdlet.ShouldProcess(($Directories -join ';'), "Remove from $name")) {
         return
     }
-    $entries = @((Read-UserPath) -split ';')
+    $entries = @((Read-Path $Scope) -split ';')
     $kept = @($entries | Where-Object { -not (Test-PathInList -Path $_ -List $Directories) })
     if ($kept.Count -ne $entries.Count) {
-        Write-UserPath ($kept -join ';')
+        Write-Path $Scope ($kept -join ';')
         foreach ($directory in $Directories) {
             if (Test-PathInList -Path $directory -List $entries) {
-                Write-Step "Removed $directory from your user Path"
+                Write-Step "Removed $directory from $name"
             }
         }
     }
@@ -1546,19 +1594,32 @@ function Get-StoreSecurity {
     return $security
 }
 
-# Creates C:\nix with its DACL in one call. Windows PowerShell has it on
+# Creates a directory with its security in one call, so that it never exists
+# with the DACL its parent passes down. Windows PowerShell has it on
 # DirectoryInfo and PowerShell 7 on FileSystemAclExtensions. When something
-# made C:\nix first, this does nothing, and the checks after it find out
+# made the directory first, this does nothing, and the checks after it find out
 # whose it is.
-function Initialize-StoreRoot {
+function Initialize-ProtectedDirectory {
     [System.Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseCompatibleTypes', '', Justification = 'FileSystemAclExtensions is called only in PowerShell 7, which has it.')]
-    param()
-    $directory = [System.IO.DirectoryInfo]::new($NovaNixStoreRoot)
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][System.Security.AccessControl.DirectorySecurity]$Security
+    )
+    $directory = [System.IO.DirectoryInfo]::new($Path)
     if ($PSVersionTable.PSEdition -eq 'Desktop') {
-        $directory.Create((Get-StoreSecurity))
+        $directory.Create($Security)
     } else {
-        [System.IO.FileSystemAclExtensions]::Create($directory, (Get-StoreSecurity))
+        [System.IO.FileSystemAclExtensions]::Create($directory, $Security)
     }
+}
+
+# Writes the DACL of a descriptor to a directory as a protected one, through a
+# handle that refuses a path that is not a directory of its own.
+function Protect-Directory([string]$Path, [System.Security.AccessControl.RawSecurityDescriptor]$Descriptor) {
+    Import-EntryNative
+    $dacl = [byte[]]::new($Descriptor.DiscretionaryAcl.BinaryLength)
+    $Descriptor.DiscretionaryAcl.GetBinaryForm($dacl, 0)
+    [NovaNix.Entry]::ProtectDirectory($Path, $dacl)
 }
 
 # Writes the protected DACL to C:\nix, which its children then inherit,
@@ -1572,10 +1633,7 @@ function Protect-StoreRoot([psobject[]]$Roots) {
         [NovaNix.Entry]::ProtectMountedVolume($NovaNixStoreRoot, $Roots[1].Path, $binary)
         return
     }
-    $descriptor = [System.Security.AccessControl.RawSecurityDescriptor]::new($binary, 0)
-    $dacl = [byte[]]::new($descriptor.DiscretionaryAcl.BinaryLength)
-    $descriptor.DiscretionaryAcl.GetBinaryForm($dacl, 0)
-    [NovaNix.Entry]::ProtectDirectory($NovaNixStoreRoot, $dacl)
+    Protect-Directory -Path $NovaNixStoreRoot -Descriptor ([System.Security.AccessControl.RawSecurityDescriptor]::new($binary, 0))
 }
 
 # Whether each part of C:\nix has the protected DACL.
@@ -1639,7 +1697,7 @@ function Install-Store {
     Import-EntryNative
     if (-not [NovaNix.Entry]::Exists($NovaNixStoreRoot)) {
         Write-Step "Creating $NovaNixStoreRoot for the store, writable only by you, SYSTEM and Administrators"
-        Initialize-StoreRoot
+        Initialize-ProtectedDirectory -Path $NovaNixStoreRoot -Security (Get-StoreSecurity)
         Assert-StoreOwned
     }
     $roots = @(Get-StoreRoot)
@@ -1673,15 +1731,23 @@ function Assert-ExistingStoreOwned {
     }
 }
 
+# Whether this process runs with an administrator's elevated token.
+function Test-Elevated {
+    $principal = [System.Security.Principal.WindowsPrincipal]::new([System.Security.Principal.WindowsIdentity]::GetCurrent())
+    return $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# Whether Developer Mode is on, which lets an account that is not an
+# administrator make symbolic links.
+function Test-DeveloperMode {
+    $unlock = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock' -Name AllowDevelopmentWithoutDevLicense -ErrorAction SilentlyContinue
+    return ($null -ne $unlock) -and ($unlock.AllowDevelopmentWithoutDevLicense -eq 1)
+}
+
 # nova-nix creates symbolic links, inside store paths and for --out-link,
 # which Windows lets a program create only in Developer Mode or elevated.
 function Test-SymlinkAllowed {
-    $principal = [System.Security.Principal.WindowsPrincipal]::new([System.Security.Principal.WindowsIdentity]::GetCurrent())
-    if ($principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)) {
-        return $true
-    }
-    $unlock = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock' -Name AllowDevelopmentWithoutDevLicense -ErrorAction SilentlyContinue
-    return ($null -ne $unlock) -and ($unlock.AllowDevelopmentWithoutDevLicense -eq 1)
+    return (Test-Elevated) -or (Test-DeveloperMode)
 }
 
 function Write-SymlinkWarning {
@@ -2178,6 +2244,80 @@ function Unregister-NovaNix {
 # Install and uninstall
 # ---------------------------------------------------------------------------
 
+# Lists the install in the installed apps, whose entry runs the uninstaller the
+# install keeps. Where there is no such uninstaller, says how to remove the
+# install instead. The install works without its entry, and has changed the Path
+# by now, so an entry that cannot be sized or written is a warning and not a
+# refusal. Only the file system's and the registry's refusals are caught:
+# anything else is a fault in this script, and is reported as one. They arrive
+# wrapped in a method invocation error, whose own message names the call and not
+# the cause.
+function Register-InstalledApp([string]$Release, [bool]$HasUninstaller) {
+    if (-not $HasUninstaller) {
+        Write-Warning 'nova-nix is installed without uninstall.ps1 and an entry in the list of installed apps: this host runs a script one statement at a time, so the installer cannot read its own text to keep a copy. To remove nova-nix, run the installer with -Uninstall.'
+        return
+    }
+    try {
+        Register-NovaNix -Release $Release
+    } catch [System.UnauthorizedAccessException], [System.Security.SecurityException], [System.IO.IOException] {
+        $cause = if ($null -ne $_.Exception.InnerException) { $_.Exception.InnerException } else { $_.Exception }
+        Write-Warning "nova-nix is installed, but could not be added to the list of installed apps: $($cause.Message)"
+    }
+}
+
+# Removes the scratch folder an install unpacked in. Windows can refuse to delete
+# a file something still has open. That must neither replace the error that
+# stopped the install nor fail an install that finished: what is left holds only
+# what the install no longer needs.
+function Remove-Scratch {
+    [CmdletBinding(SupportsShouldProcess)]
+    param([Parameter(Mandatory)][string]$Scratch)
+
+    if (-not $PSCmdlet.ShouldProcess($Scratch, 'Remove')) {
+        return
+    }
+    if (Test-Path -LiteralPath $Scratch) {
+        try {
+            Remove-Tree -Path $Scratch
+        } catch {
+            Write-Warning "could not remove the scratch folder ${Scratch}; it can be deleted by hand: $($_.Exception.Message)"
+        }
+    }
+}
+
+# Gets the release's archive and checksums into the scratch folder, from the
+# folder $From names or from the release's page, refuses an archive that does not
+# match its checksum, unpacks it and runs its nova-nix to learn its version. The
+# unpacked folder is Staged, and Reported what nova-nix says its version is.
+function Expand-Release([string]$Scratch, [string]$Version, [string]$From) {
+    $zip = Join-Path $Scratch $NovaNixArchive
+    $sums = Join-Path $Scratch 'SHA256SUMS'
+    if ($From) {
+        Copy-Item -LiteralPath (Join-Path $From $NovaNixArchive) -Destination $zip
+        Copy-Item -LiteralPath (Join-Path $From 'SHA256SUMS') -Destination $sums
+    } else {
+        if (-not $Version) {
+            $Version = Get-LatestVersion
+        }
+        $base = "https://github.com/$NovaNixRepository/releases/download/v$Version"
+        Save-Download -Url "$base/$NovaNixArchive" -Path $zip
+        Save-Download -Url "$base/SHA256SUMS" -Path $sums
+    }
+    Assert-Checksum -ArchivePath $zip -SumsPath $sums
+
+    $unpack = Join-Path $Scratch 'unpack'
+    Expand-Archive -LiteralPath $zip -DestinationPath $unpack
+    $staged = Join-Path $unpack $NovaNixStem
+    $executable = Join-Path $staged 'bin\nova-nix.exe'
+    if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) {
+        throw "$NovaNixArchive does not hold $NovaNixStem\bin\nova-nix.exe"
+    }
+    return [pscustomobject]@{
+        Staged = $staged
+        Reported = Get-ReportedVersion -Executable $executable -Expected $Version
+    }
+}
+
 function Install-NovaNix([string]$Version, [string]$From) {
     Assert-InstallRoot 'exists and does not hold a nova-nix install; move it away, then run this again'
     # Before anything is downloaded or unpacked: a store that is refused needs
@@ -2192,29 +2332,9 @@ function Install-NovaNix([string]$Version, [string]$From) {
     $scratch = Join-Path $programs ('.nova-nix-' + [guid]::NewGuid().ToString('N'))
     [void](New-Item -ItemType Directory -Path $scratch)
     try {
-        $zip = Join-Path $scratch $NovaNixArchive
-        $sums = Join-Path $scratch 'SHA256SUMS'
-        if ($From) {
-            Copy-Item -LiteralPath (Join-Path $From $NovaNixArchive) -Destination $zip
-            Copy-Item -LiteralPath (Join-Path $From 'SHA256SUMS') -Destination $sums
-        } else {
-            if (-not $Version) {
-                $Version = Get-LatestVersion
-            }
-            $base = "https://github.com/$NovaNixRepository/releases/download/v$Version"
-            Save-Download -Url "$base/$NovaNixArchive" -Path $zip
-            Save-Download -Url "$base/SHA256SUMS" -Path $sums
-        }
-        Assert-Checksum -ArchivePath $zip -SumsPath $sums
-
-        $unpack = Join-Path $scratch 'unpack'
-        Expand-Archive -LiteralPath $zip -DestinationPath $unpack
-        $staged = Join-Path $unpack $NovaNixStem
-        $executable = Join-Path $staged 'bin\nova-nix.exe'
-        if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) {
-            throw "$NovaNixArchive does not hold $NovaNixStem\bin\nova-nix.exe"
-        }
-        $reported = Get-ReportedVersion -Executable $executable -Expected $Version
+        $release = Expand-Release -Scratch $scratch -Version $Version -From $From
+        $staged = $release.Staged
+        $reported = $release.Reported
 
         if ($null -ne $uninstaller) {
             Write-Uninstaller -Staged $staged -Source $uninstaller
@@ -2222,66 +2342,20 @@ function Install-NovaNix([string]$Version, [string]$From) {
         Install-Store
         Move-Install -Staged $staged
         # The profile's entry is put first after nova-nix's, so it is ahead.
-        Add-UserPath (Join-Path $NovaNixRoot 'bin')
-        Add-UserPath $NovaNixProfileBin
+        Add-PathEntry -Scope User -Directory (Join-Path $NovaNixRoot 'bin') -Position First
+        Add-PathEntry -Scope User -Directory $NovaNixProfileBin -Position First
     } finally {
-        # Windows can refuse to delete a file something still has open. That
-        # must neither replace the error that stopped the install nor fail an
-        # install that finished: what is left holds only what the install no
-        # longer needs.
-        if (Test-Path -LiteralPath $scratch) {
-            try {
-                Remove-Tree -Path $scratch
-            } catch {
-                Write-Warning "could not remove the scratch folder ${scratch}; it can be deleted by hand: $($_.Exception.Message)"
-            }
-        }
+        Remove-Scratch $scratch
     }
-    if ($null -eq $uninstaller) {
-        Write-Warning 'nova-nix is installed without uninstall.ps1 and an entry in the list of installed apps: this host runs a script one statement at a time, so the installer cannot read its own text to keep a copy. To remove nova-nix, run the installer with -Uninstall.'
-    } else {
-        # The install works without its entry, and has changed the Path by now,
-        # so an entry that cannot be sized or written is a warning and not a
-        # refusal. Only the file system's and the registry's refusals are
-        # caught: anything else is a fault in this script, and is reported as
-        # one. They arrive wrapped in a method invocation error, whose own
-        # message names the call and not the cause.
-        try {
-            Register-NovaNix -Release $reported.Substring($NovaNixReportPrefix.Length)
-        } catch [System.UnauthorizedAccessException], [System.Security.SecurityException], [System.IO.IOException] {
-            $cause = if ($null -ne $_.Exception.InnerException) { $_.Exception.InnerException } else { $_.Exception }
-            Write-Warning "nova-nix is installed, but could not be added to the list of installed apps: $($cause.Message)"
-        }
-    }
+    Register-InstalledApp -Release $reported.Substring($NovaNixReportPrefix.Length) -HasUninstaller ($null -ne $uninstaller)
     Write-SymlinkWarning
     Write-Step "$reported is installed in $NovaNixRoot."
     Write-Step 'Open a new terminal to use it.'
 }
 
-# Everything that can refuse runs before anything is removed, so a refusal
-# leaves the install as it was.
-function Uninstall-NovaNix([switch]$RemoveStore, [switch]$Kept) {
-    Assert-InstallRoot 'does not hold a nova-nix install; leaving it in place' -Kept:$Kept
-    if ($RemoveStore) {
-        Assert-ExistingStoreOwned
-    }
-    Move-OutOfInstall
-    Remove-UserPath -Directories @((Join-Path $NovaNixRoot 'bin'), $NovaNixProfileBin)
-
-    if (Test-Path -LiteralPath $NovaNixRoot) {
-        Remove-Install
-        Write-Step "Removed $NovaNixRoot"
-    } else {
-        Write-Step "nova-nix is not installed in $NovaNixRoot"
-    }
-    Unregister-NovaNix
-
-    if (-not $RemoveStore) {
-        if (Test-Path -LiteralPath $NovaNixStore) {
-            Write-Step "The store in $NovaNixStore is kept; -Uninstall -RemoveStore removes it"
-        }
-        return
-    }
+# Removes the store, C:\nix once nothing else is in it, and what nova-nix keeps
+# for this user.
+function Uninstall-NovaNixStore {
     Import-EntryNative
     if ([NovaNix.Entry]::Exists($NovaNixStore)) {
         Remove-Tree -Path $NovaNixStore
@@ -2298,6 +2372,33 @@ function Uninstall-NovaNix([switch]$RemoveStore, [switch]$Kept) {
         }
     }
     Uninstall-NovaNixState
+}
+
+# Everything that can refuse runs before anything is removed, so a refusal
+# leaves the install as it was.
+function Uninstall-NovaNix([switch]$RemoveStore, [switch]$Kept) {
+    Assert-InstallRoot 'does not hold a nova-nix install; leaving it in place' -Kept:$Kept
+    if ($RemoveStore) {
+        Assert-ExistingStoreOwned
+    }
+    Move-OutOfInstall
+    Remove-PathEntry -Scope User -Directories @((Join-Path $NovaNixRoot 'bin'), $NovaNixProfileBin)
+
+    if (Test-Path -LiteralPath $NovaNixRoot) {
+        Remove-Install
+        Write-Step "Removed $NovaNixRoot"
+    } else {
+        Write-Step "nova-nix is not installed in $NovaNixRoot"
+    }
+    Unregister-NovaNix
+
+    if (-not $RemoveStore) {
+        if (Test-Path -LiteralPath $NovaNixStore) {
+            Write-Step "The store in $NovaNixStore is kept; -Uninstall -RemoveStore removes it"
+        }
+        return
+    }
+    Uninstall-NovaNixStore
 }
 
 function Invoke-NovaNixInstaller([string]$Version, [string]$From, [switch]$StoreOnly, [switch]$Uninstall, [switch]$RemoveStore) {
