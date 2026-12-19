@@ -104,11 +104,15 @@ owns, or that upstream Nix manages; a link, a socket or a pipe of yours, or
 another account's entry, in `/nix` outside the store; a file in the store that
 sets a user or group id and is not yours; a file of root's in the store with more
 than one name, which the first run cannot tell from a hard link to a file of the
-system's; and a mount inside `/nix`, which is refused even where it is yours.
-Remove the entry, then run the installer again. A `/nix` that is root's and holds
-more than an empty directory is refused too, unless the record, the service, the
-program or the build users show that this installer made it root's, and the
-message says what to do about each case.
+system's; and a mount at `/nix` or inside it that another account made or can
+make, which shows what that account chooses and can be detached and attached
+again: a FUSE mount, and on macOS any mount, a disk image or a network share
+among them, that an account other than root mounted. A separate filesystem that
+root mounted, for `/nix/store` or `/nix/var`, is allowed. Remove the entry, then
+run the installer again. A `/nix` that is root's and holds more than an empty
+directory is refused too, unless the record, the service, the program or the
+build users show that this installer made it root's, and the message says what to
+do about each case.
 
 A run that stops after `/nix` is recorded is finished by running the installer
 again. One that is killed between giving `/nix` to root and writing the record

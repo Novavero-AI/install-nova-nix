@@ -2234,20 +2234,41 @@ first_state_foreign() {
     -o \( ! -user "${root_uid}" ! -type f ! -type d \) \) -print -quit
 }
 
-# Prints the first mount point inside directory $1, and nothing when there is
-# none. What a mount shows there is not what the directory holds, and one that
-# another account made, as a FUSE mount is made, could show root's tools files of
-# its own after the install looked. The mount table lists a mount whatever
-# device it is on. Fails when the table cannot be read.
-first_mount_below() {
+# Prints the first mount point that is directory $1 or is inside it and that an
+# account other than root can make, and nothing when there is none. Such a mount
+# shows what its maker chooses, so one over the store or the daemon's
+# directories could show root's tools files of its own, and its maker can detach
+# it and attach it again after the install looked. On Linux those are the FUSE
+# mounts, of type fuse or fuse.NAME in the mount table. On macOS the mount table
+# names the account that mounted a filesystem, as "mounted by NAME" among its
+# options, unless root did, so those are the mounts of any account but root and
+# the macfuse and osxfuse mounts. A mount of another filesystem that root made,
+# for the store or for /nix/var, is the machine's own and is left. Fails when
+# the table cannot be read.
+first_other_mount() {
   case ${os} in
-    linux) awk -v root="$1" 'index($5, root "/") == 1 { print $5; exit }' /proc/self/mountinfo ;;
+    linux)
+      awk -v root="$1" '$5 == root || index($5, root "/") == 1 {
+        for (field = 7; field <= NF && $field != "-"; field++) { }
+        if ($(field + 1) == "fuse" || $(field + 1) ~ /^fuse\./) { print $5; exit }
+      }' /proc/self/mountinfo
+      ;;
     macos)
       /sbin/mount | awk -v root="$1" '{
-        at = index($0, " on " root "/")
-        if (at > 0) {
-          mounted = substr($0, at + 4)
-          sub(/ \([^(]*\)$/, "", mounted)
+        if (!match($0, / \([^(]*\)$/)) next
+        head = substr($0, 1, RSTART - 1)
+        listed = substr($0, RSTART + 2, RLENGTH - 3)
+        at = index(head, " on " root "/")
+        if (at > 0) mounted = substr(head, at + 4)
+        else if (substr(head, length(head) - length(root) - 3) == " on " root) mounted = root
+        else next
+        count = split(listed, options, ",")
+        user = ""
+        for (item = 2; item <= count; item++) {
+          sub(/^ +/, "", options[item])
+          if (index(options[item], "mounted by ") == 1) user = substr(options[item], 12)
+        }
+        if (options[1] == "macfuse" || options[1] == "osxfuse" || (user != "" && user != "root")) {
           print mounted
           exit
         }
@@ -2256,13 +2277,19 @@ first_mount_below() {
   esac
 }
 
+# Dies when directory $1, or a directory inside it, is a mount that an account
+# other than root can make.
+check_mounts() {
+  mounted=$(first_other_mount "$1") || die "cannot read the table of mounts"
+  [ -z "${mounted}" ] || die "${mounted} is a mount that an account other than root made or can make (a FUSE mount, or on macOS one mounted by another account), so it shows what that account chooses, not what ${root_shown} holds, and that account can detach it and attach it again; unmount it, then run this again"
+}
+
 # Dies when something in directory $1, which holds the store and the state the
-# daemon reads and runs as root, is a mount, or is a link, another account's or
-# a hard link to a file of the system's, which the take would not make the
+# daemon reads and runs as root, is a mount another account made, or is a link, another account's
+# or a hard link to a file of the system's, which the take would not make the
 # daemon's to serve. The state is what is in /nix outside the store.
 check_state_tree() {
-  mounted=$(first_mount_below "$1") || die "cannot read the table of mounts"
-  [ -z "${mounted}" ] || die "${mounted} is a mount point inside ${root_shown}, where what it shows is not what the install looks at, and one that another account made could stand in for the store or for what the daemon runs from; unmount it, then run this again"
+  check_mounts "$1"
   found=$(first_state_foreign "$1" "$(id -u)") \
     || die "cannot read all of ${root_shown}, so whose it is cannot be told; leaving it in place"
   [ -z "${found}" ] || die "${root_shown}${found#"$1"} is neither root's nor $(id -un)'s, or is $(id -un)'s and is a link or another kind that is not a file or a directory, so it is not this installer's to take over; leaving it in place"
@@ -2798,6 +2825,7 @@ make_daemon_store() {
   if [ "${convert}" = yes ]; then
     check_store_taken
   fi
+  check_mounts "${nix_root}"
   for rel in ${daemon_dirs}; do
     make_root_dir "${nix_root}/${rel}"
   done

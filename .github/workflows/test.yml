@@ -1512,6 +1512,29 @@ jobs:
             done
           }
 
+          # Detaches a disk image, as hdiutil's arguments say. Something macOS runs
+          # can hold the volume open for a moment, which a detach refuses as busy.
+          detach_attempts=5
+          detach_wait_seconds=3
+          retry_detach() {
+            for _ in $(seq 1 "${detach_attempts}"); do
+              if hdiutil detach "$@"; then return 0; fi
+              sleep "${detach_wait_seconds}"
+            done
+            return 1
+          }
+
+          # Detaches the image mounted at $1: tried again after a short wait, then
+          # forced and tried again, and what holds the volume is logged before this
+          # fails.
+          detach_volume() {
+            retry_detach "$1" && return 0
+            retry_detach -force "$1" && return 0
+            sudo lsof +D "$1" || true
+            hdiutil info
+            return 1
+          }
+
           # Prints each of the files and directories under the paths given that
           # holds an ACL entry.
           acls_in() {
@@ -2155,22 +2178,62 @@ jobs:
           sudo rm /nix/store/linked-sudo
           no_daemon_traces
 
-      # A mount shows what its maker chooses, and an unprivileged one, as a FUSE
-      # mount is, can be made by any account while the install runs.
-      - name: A mount inside /nix is refused (Linux)
+      # A FUSE mount shows what its maker chooses, and an unprivileged one can be
+      # made by any account while the install runs, so one inside /nix is
+      # refused. A mount of another filesystem is the machine's own, and the
+      # install looks into it: the entry the runner left in it is what is
+      # refused, not the mount.
+      - name: A FUSE mount inside /nix is refused, and another filesystem is not (Linux)
         if: runner.os == 'Linux'
         run: |
           set -euo pipefail
           . "${RUNNER_TEMP}/daemon.sh"
-          unmount() { sudo umount /nix/mounted 2> /dev/null || true; }
+          unmount() {
+            sudo umount /nix/fuse /nix/other-filesystem 2> /dev/null || true
+          }
           trap unmount EXIT
-          sudo mkdir /nix/mounted
-          sudo mount -t tmpfs tmpfs /nix/mounted
-          refused 1 '/nix/mounted is a mount point inside /nix' --daemon --from "${RELEASE_DIR}"
+          sudo mkdir /nix/other-filesystem
+          sudo mount -t tmpfs -o mode=0755 tmpfs /nix/other-filesystem
+          sudo touch /nix/other-filesystem/left
+          sudo chown "${OTHER_USER}" /nix/other-filesystem/left
+          refused 1 "/nix/other-filesystem/left is neither root's nor $(id -un)'s" --daemon --from "${RELEASE_DIR}"
+          no_service
+          sudo umount /nix/other-filesystem
+          sudo apt-get update -qq
+          sudo apt-get install --yes --no-install-recommends bindfs
+          sudo mkdir /nix/fuse
+          sudo bindfs /tmp /nix/fuse
+          grep -q ' /nix/fuse .* fuse\.bindfs ' /proc/self/mountinfo || fail "/nix/fuse is not a FUSE mount"
+          refused 1 '/nix/fuse is a mount that an account other than root made or can make' --daemon --from "${RELEASE_DIR}"
           no_service
           unmount
           trap - EXIT
-          sudo rmdir /nix/mounted
+          sudo rmdir /nix/fuse /nix/other-filesystem
+          no_daemon_traces
+
+      # The mount table names the account that mounted a filesystem unless root
+      # did, and a mount of another account's inside /nix shows what its maker
+      # chooses, which the maker can detach and attach again later.
+      - name: A mount another account made inside /nix is refused (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          . "${RUNNER_TEMP}/daemon.sh"
+          # The store's own volume, which the installer mounts as root, is not
+          # shown as mounted by an account, or every run would refuse it.
+          if mount | grep -F ' on /nix (' | grep -F 'mounted by'; then fail "/nix is shown as mounted by an account"; fi
+          attached=/nix/attached
+          cleanup() { if [ -d "${attached}" ]; then detach_volume "${attached}" || true; fi; }
+          trap cleanup EXIT
+          hdiutil create -size 8m -fs APFS -volname attached "${RUNNER_TEMP}/attached.dmg"
+          mkdir "${attached}"
+          hdiutil attach -nobrowse -mountpoint "${attached}" "${RUNNER_TEMP}/attached.dmg"
+          mount | grep -F " on ${attached} " | grep -F "mounted by $(id -un)" || fail "${attached} is not shown as mounted by $(id -un)"
+          refused 1 "${attached} is a mount that an account other than root made or can make" --daemon --from "${RELEASE_DIR}"
+          no_service
+          detach_volume "${attached}"
+          trap - EXIT
+          rmdir "${attached}"
           no_daemon_traces
 
       # An ACL entry that gives another account write access shows as a group
