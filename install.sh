@@ -167,6 +167,8 @@ tee=/usr/bin/tee
 touch=/usr/bin/touch
 mktemp=/usr/bin/mktemp
 find=/usr/bin/find
+sh=/bin/sh
+cat=/bin/cat
 mkdir=/bin/mkdir
 rmdir=/bin/rmdir
 chmod=/bin/chmod
@@ -1614,6 +1616,7 @@ check_daemon_platform() {
 # is not to be had.
 check_root_access() {
   as_root "${root_probe}" || die "the install needs root, and ${sudo} would not run a command as root"
+  root_checked=yes
 }
 
 # ---------------------------------------------------------------------------
@@ -1870,16 +1873,55 @@ make_build_accounts() {
 # The system's configuration
 # ---------------------------------------------------------------------------
 #
-# nova-nix's daemon reads /etc/nix/nix.conf, and as root defaults the build
-# users' group to nixbld and the trusted users to root, so the install writes no
-# file there. One that is there is read as root's, as is each file it includes,
-# so each must be root's alone, and none may name another group of build users,
-# which the accounts made here would not be in.
+# nova-nix's daemon reads /etc/nix/nix.conf, then /etc/xdg/nix/nix.conf and
+# nix/nix.conf in root's own .config, each overriding what the one before sets,
+# and as root defaults the build users' group to nixbld and the trusted users to
+# root, so the install writes no file there. A file that is there is read as
+# root's, as is each file it includes, so each must be a plain file that root
+# alone can change, in directories that root alone can change, and none may name
+# another group of build users, which the accounts made here would not be in.
+
+# Runs "$@" as root once root access has been checked, and as this user before.
+# A directory of root's can be closed to this user, as root's home is, and root
+# sees all of it; before root access is checked, only what any user can see is
+# looked at.
+root_view() {
+  if [ "${root_checked}" = yes ]; then
+    as_root "$@"
+  else
+    "$@"
+  fi
+}
+
+# Whether the path $1 is of the find type $2 (f, d or l), not following a link.
+view_is() {
+  [ -n "$(root_view "${find}" "$1" -maxdepth 0 -type "$2" -print 2>/dev/null)" ]
+}
+
+# Whether the path $1 is a directory, or a link to one.
+view_is_dir() {
+  [ -n "$(root_view "${find}" -L "$1" -maxdepth 0 -type d -print 2>/dev/null)" ]
+}
+
+# Whether anything is at the path $1, a link to nothing included.
+view_exists() {
+  [ -n "$(root_view "${find}" "$1" -maxdepth 0 -print 2>/dev/null)" ]
+}
 
 # Prints $1 when an account other than root can change it, following a link
 # there, and nothing when only root can.
 changeable_by_others() {
-  find -L "$1" -prune \( ! -user "${root_uid}" -o -perm -0020 -o -perm -0002 \) -print
+  root_view "${find}" -L "$1" -prune \( ! -user "${root_uid}" -o -perm -0020 -o -perm -0002 \) -print
+}
+
+# Whether the file $1 is one that root alone can change and that root alone can
+# change the way to: it is not a link, it is root's and no one else's to write,
+# and no directory on the way to it, as it is spelled and as it resolves, is
+# anyone else's to change.
+root_alone_conf() {
+  root_alone_file "$1" || return 1
+  others=$(changeable_by_others "$1") || return 1
+  [ -z "${others}" ]
 }
 
 # Prints the path of the file that the include of $2 names in the file in
@@ -1915,21 +1957,23 @@ conf_include_path() {
 # "include" fails when the file cannot be read, "!include" goes on without it,
 # and a file that includes one being read is refused. $2 lists the files being
 # read, one to a line, the outermost first. A file read for the daemon must be
-# root's alone, and so must the directory it is in, or the nearest one there is
-# when a "!include" names a file that is not there, which could be made.
+# a plain file that root alone can change, in directories that root alone can
+# change, and so must the nearest directory there is where a "!include" names a
+# file that is not there, which could be made. A setting's item is "set", its
+# name, the file it is in and its value, which may be empty and so comes last.
 conf_stream() {
   conf_file=$1
   conf_chain=$2
   conf_dir=${conf_file%/*}
-  if ! others=$(changeable_by_others "${conf_file}") || ! others_dir=$(changeable_by_others "${conf_dir:-/}"); then
+  if ! root_alone_conf "${conf_file}"; then
+    printf 'error\t%s is not root'\''s alone (it is a link, or an account other than root can change it or a directory on the way to it), so accounts other than root can change what the daemon reads\t\n' "${conf_file}"
+    return 0
+  fi
+  if ! conf_text=$(root_view "${cat}" "${conf_file}"); then
     printf 'error\tcannot read %s\t\n' "${conf_file}"
     return 0
   fi
-  if [ -n "${others}" ] || [ -n "${others_dir}" ]; then
-    printf 'error\t%s is not root'\''s alone, so accounts other than root can change what the daemon reads\t\n' "${conf_file}"
-    return 0
-  fi
-  conf_items=$(awk '{
+  conf_items=$(printf '%s\n' "${conf_text}" | awk '{
     sub(/#.*/, "")
     gsub(/[\t\r]/, " ")
     if (NF == 0) next
@@ -1943,14 +1987,14 @@ conf_stream() {
       print "set\t" $1 "\t" value; next
     }
     print "error\tsyntax error in a configuration line\t"
-  }' "${conf_file}") || {
+  }') || {
     printf 'error\tcannot read %s\t\n' "${conf_file}"
     return 0
   }
   tab=$(printf '\t')
   while IFS="${tab}" read -r item_kind item_a item_b; do
     case ${item_kind} in
-      set) printf 'set\t%s\t%s\n' "${item_a}" "${item_b}" ;;
+      set) printf 'set\t%s\t%s\t%s\n' "${item_a}" "${conf_file}" "${item_b}" ;;
       error) printf 'error\t%s: %s\t\n' "${conf_file}" "${item_a}" ;;
       include | optional)
         target=$(conf_include_path "${conf_dir:-/}" "${item_a}")
@@ -1964,20 +2008,13 @@ ${target}
             continue
             ;;
         esac
-        if [ -f "${target}" ]; then
+        if view_exists "${target}"; then
           (conf_stream "${target}" "${conf_chain}
 ${target}")
         elif [ "${item_kind}" = include ]; then
           printf 'error\t%s includes %s, which cannot be read\t\n' "${conf_file}" "${target}"
-        else
-          absent_dir=${target%/*}
-          while [ -n "${absent_dir}" ] && [ ! -d "${absent_dir}" ]; do
-            absent_dir=${absent_dir%/*}
-          done
-          absent_others=$(changeable_by_others "${absent_dir:-/}") || absent_others=${absent_dir:-/}
-          if [ -n "${absent_others}" ]; then
-            printf 'error\t%s may include %s, which an account other than root can make\t\n' "${conf_file}" "${target}"
-          fi
+        elif ! conf_absent_alone "${target}"; then
+          printf 'error\t%s may include %s, which an account other than root can make\t\n' "${conf_file}" "${target}"
         fi
         ;;
     esac
@@ -1986,29 +2023,50 @@ ${conf_items}
 EOF
 }
 
+# Whether root alone could make the file $1, which is not there: the nearest
+# directory that is, or the one above it where none is, is one that root alone
+# can change, as is each above it.
+conf_absent_alone() {
+  absent_dir=${1%/*}
+  while [ -n "${absent_dir}" ] && ! view_is_dir "${absent_dir}"; do
+    absent_dir=${absent_dir%/*}
+  done
+  root_alone_dir "${absent_dir:-/}"
+}
+
+# Prints what the daemon reads from the file $1 as conf_stream does, or an error
+# item when the file is not there and an account other than root could make it.
+conf_location() {
+  if view_exists "$1"; then
+    conf_stream "$1" "$1"
+  elif ! conf_absent_alone "$1"; then
+    printf 'error\t%s is not there, and an account other than root could make it, which the daemon would then read\t\n' "$1"
+  fi
+}
+
+# Dies when what the daemon reads is not root's alone, or sets build-users-group
+# to another group than the one the build users are in. The files are those the
+# daemon reads with no environment set: the system's, the machine-wide one under
+# /etc/xdg and root's own, the last of which wins, as it does there.
 check_system_config() {
-  conf_dir=/etc/nix
-  conf=${conf_dir}/nix.conf
-  if [ -e "${conf_dir}" ]; then
-    [ -d "${conf_dir}" ] || die "${conf_dir} is not a directory; leaving it in place"
-    found=$(changeable_by_others "${conf_dir}") || die "cannot read ${conf_dir}; leaving it in place"
-    [ -z "${found}" ] || die "${conf_dir} is not root's alone, so accounts other than root can change what the daemon reads; leaving it in place"
-  fi
-  if [ ! -e "${conf}" ]; then
-    return 0
-  fi
-  [ -f "${conf}" ] || die "${conf} is not a file; leaving it in place"
-  conf_settings=$(conf_stream "${conf}" "${conf}")
+  root_home=~root
+  conf_settings=$(
+    for conf in /etc/nix/nix.conf /etc/xdg/nix/nix.conf "${root_home}/.config/nix/nix.conf"; do
+      conf_location "${conf}"
+    done
+  )
   conf_group_set=no
   conf_group=
+  conf_group_file=
   tab=$(printf '\t')
-  while IFS="${tab}" read -r item_kind item_a item_b; do
+  while IFS="${tab}" read -r item_kind item_a item_b item_c; do
     case ${item_kind} in
       error) die "${item_a}; leaving it in place" ;;
       set)
         if [ "${item_a}" = build-users-group ]; then
           conf_group_set=yes
-          conf_group=${item_b}
+          conf_group_file=${item_b}
+          conf_group=${item_c}
         fi
         ;;
     esac
@@ -2016,7 +2074,7 @@ check_system_config() {
 ${conf_settings}
 EOF
   if [ "${conf_group_set}" = yes ] && [ "${conf_group}" != "${build_group}" ]; then
-    die "${conf} sets build-users-group to '${conf_group}', and the build users here are in ${build_group}; set it to ${build_group} or remove it, then run this again"
+    die "${conf_group_file} sets build-users-group to '${conf_group}', and the build users here are in ${build_group}; set it to ${build_group} or remove it, then run this again"
   fi
 }
 
@@ -2483,7 +2541,7 @@ refuse_when_daemon_present() {
 
 # Whether directory $1 is a nova-nix install that only root can change.
 program_dir_ok() {
-  [ -d "$1" ] && [ ! -L "$1" ] && [ -f "$1/bin/nova-nix" ] || return 1
+  view_is "$1" d && view_is "$1/bin/nova-nix" f || return 1
   others=$(changeable_by_others "$1") || return 1
   [ -z "${others}" ]
 }
@@ -3072,7 +3130,7 @@ root_alone_path() {
       */*) rest=${rest#*/} ;;
       *) rest= ;;
     esac
-    [ -d "${walked}" ] || return 1
+    view_is_dir "${walked}" || return 1
     found=$(changeable_by_others "${walked}") || return 1
     [ -z "${found}" ] || return 1
   done
@@ -3085,7 +3143,8 @@ root_alone_path() {
 # link leads replaces that.
 root_alone_dir() {
   root_alone_path "$1" || return 1
-  real_dir=$(cd "$1" && pwd -P) || return 1
+  # shellcheck disable=SC2016 # The $1 is the script's, which is the path after sh.
+  real_dir=$(root_view "${sh}" -c 'cd -- "$1" && pwd -P' sh "$1") || return 1
   [ "${real_dir}" = "$1" ] || root_alone_path "${real_dir}"
 }
 
@@ -3094,7 +3153,7 @@ root_alone_dir() {
 # so what root writes lands in the file this names, and no one else could have
 # steered it elsewhere.
 root_alone_file() {
-  [ ! -L "$1" ] && root_alone_dir "${1%/*}"
+  ! view_is "$1" l && root_alone_dir "${1%/*}"
 }
 
 # Makes the conf.d directory $1 of a fish prefix when it is missing, and fails
@@ -3689,6 +3748,9 @@ main() {
   user_owned=no
   acl_scan=no
   previous_ours=no
+  # Whether root access has been checked, after which root looks at paths that
+  # are closed to this user.
+  root_checked=no
   # The question to the daemon in the background, and the watch that stops it.
   probe_pid=
   watchdog_pid=

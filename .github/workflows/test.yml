@@ -1944,7 +1944,23 @@ jobs:
           refused 1 '/etc/nix/extra.conf is not root'"'"'s alone' --daemon --from "${RELEASE_DIR}"
           echo 'include missing.conf' | sudo tee /etc/nix/nix.conf > /dev/null
           refused 1 'which cannot be read' --daemon --from "${RELEASE_DIR}"
+          # A file that is a link is refused, since what it leads to is read
+          # from wherever the link says.
+          echo 'build-users-group = nixbld' | sudo tee /etc/nix/real.conf > /dev/null
+          sudo ln -sf real.conf /etc/nix/nix.conf
+          refused 1 '/etc/nix/nix.conf is not root'"'"'s alone' --daemon --from "${RELEASE_DIR}"
           sudo rm -r /etc/nix
+          # The daemon also reads /etc/xdg/nix/nix.conf and root's own
+          # nix.conf, which override /etc/nix/nix.conf.
+          root_home=$(eval echo '~root')
+          sudo mkdir -p /etc/xdg/nix "${root_home}/.config/nix"
+          for conf in /etc/xdg/nix/nix.conf "${root_home}/.config/nix/nix.conf"; do
+            echo 'build-users-group = otherbuild' | sudo tee "${conf}" > /dev/null
+            refused 1 "${conf} sets build-users-group to 'otherbuild'" --daemon --from "${RELEASE_DIR}"
+            sudo rm "${conf}"
+          done
+          sudo rm -r /etc/xdg/nix "${root_home}/.config/nix"
+          sudo rmdir /etc/xdg 2> /dev/null || true
           no_daemon_traces
           [ ! -e /nix ] || fail "/nix was made before refusing"
 
@@ -2300,6 +2316,25 @@ jobs:
           check_accounts
           account_listing | diff "${RUNNER_TEMP}/accounts-before" -
           lines_once
+          check_owners
+          build_as_user "${share}/uid.nix" > /dev/null
+
+      # A run that is killed after it moved the previous program aside leaves it
+      # in a directory only root can enter, and the next run puts it back, as it
+      # finds it to be a nova-nix install of root's recorded as installed.
+      - name: A previous release a killed run left aside is put back
+        run: |
+          set -euo pipefail
+          . "${RUNNER_TEMP}/daemon.sh"
+          old=$(daemon_pid)
+          sudo mkdir -m 0700 /nix/var/nova-nix.previous.killed
+          sudo mv "${daemon_root}" /nix/var/nova-nix.previous.killed/install
+          sh install.sh --daemon --from "${RELEASE_DIR}" 2>&1 | tee "${RUNNER_TEMP}/settle.log"
+          grep -qF "Put the previous install back in ${daemon_root}" "${RUNNER_TEMP}/settle.log" \
+            || fail "the previous install was not put back"
+          [ -z "$(sudo find /nix/var -maxdepth 1 -name 'nova-nix.*' -print)" ] || fail "the install left a directory beside the program"
+          [ "$(daemon_pid)" = "${old}" ] || fail "the daemon was started again"
+          check_service
           check_owners
           build_as_user "${share}/uid.nix" > /dev/null
 
