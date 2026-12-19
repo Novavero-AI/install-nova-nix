@@ -3544,6 +3544,162 @@ jobs:
           if (Test-Path -LiteralPath $root) { throw 'the empty folder was left' }
           if (Test-Path -LiteralPath $listed) { throw 'the entry outlived the empty folder' }
 
+      # Any copy of the installer saved as uninstall.ps1 is an uninstaller as far
+      # as its text goes, and any folder can hold a bin\nova-nix.exe of its own,
+      # so the folder an uninstaller is in is an install only when the list of
+      # installed apps names it. Run bare from a folder with something else in
+      # it, as one saved from a download or copied to the desktop is, it refuses,
+      # and the folder, the install the list names and the user Path stay as they
+      # were, with the install there is and with none.
+      - name: A copy of the uninstaller outside the install is refused
+        run: |
+          $root = Join-Path $env:LOCALAPPDATA 'Programs\nova-nix'
+          $folder = Join-Path $env:RUNNER_TEMP 'saved-uninstaller'
+          $copy = Join-Path $folder 'uninstall.ps1'
+          $notes = Join-Path $folder 'notes.txt'
+          $ownProgram = Join-Path $folder 'bin\nova-nix.exe'
+          $installer = (Resolve-Path -LiteralPath install.ps1).Path
+          $listed = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\nova-nix'
+          & $installer -From $env:RELEASE_DIR
+          $cases = @(
+            @{ Name = 'the uninstaller of an install'; Source = (Join-Path $root 'uninstall.ps1'); Installed = $true; OwnProgram = $false },
+            @{ Name = 'the installer, with an install'; Source = $installer; Installed = $true; OwnProgram = $false },
+            @{ Name = 'the installer, with no install'; Source = $installer; Installed = $false; OwnProgram = $false },
+            @{ Name = 'the installer beside a program of its own, with no install'; Source = $installer; Installed = $false; OwnProgram = $true }
+          )
+          foreach ($case in $cases) {
+            if (-not $case.Installed -and (Test-Path -LiteralPath $root)) { & $installer -Uninstall }
+            $pathBefore = [Environment]::GetEnvironmentVariable('Path', 'User')
+            [void](New-Item -ItemType Directory -Path $folder)
+            Copy-Item -LiteralPath $case.Source -Destination $copy
+            Set-Content -LiteralPath $notes -Value 'mine'
+            if ($case.OwnProgram) {
+              [void](New-Item -ItemType Directory -Path (Split-Path -Parent $ownProgram))
+              Set-Content -LiteralPath $ownProgram -Value 'mine'
+            }
+            $refusal = $null
+            try { & $copy } catch { $refusal = $_.Exception.Message }
+            if ($null -eq $refusal) { throw "went ahead from $($case.Name)" }
+            Write-Host "$($case.Name): refused: $refusal"
+            if ($refusal -notlike '*does not hold a nova-nix install*') { throw "$($case.Name): refused for another reason: $refusal" }
+            if ((Get-Content -LiteralPath $notes) -cne 'mine') { throw "$($case.Name): the other file changed" }
+            if (-not (Test-Path -LiteralPath $copy -PathType Leaf)) { throw "$($case.Name): the copy was removed" }
+            if ($case.OwnProgram -and ((Get-Content -LiteralPath $ownProgram) -cne 'mine')) { throw "$($case.Name): the program of its own was removed" }
+            if ([Environment]::GetEnvironmentVariable('Path', 'User') -cne $pathBefore) { throw "$($case.Name): the user Path changed" }
+            if ($case.Installed) {
+              if (-not (Test-Path -LiteralPath (Join-Path $root 'bin\nova-nix.exe') -PathType Leaf)) { throw "$($case.Name): the install lost its program" }
+              if (-not (Test-Path -LiteralPath $listed)) { throw "$($case.Name): the install lost its entry" }
+            }
+            Remove-Item -LiteralPath $folder -Recurse
+          }
+
+      # An uninstall that stops partway leaves what running it again finishes,
+      # whether the installer's -Uninstall or the uninstaller kept in the install
+      # stopped, and whether either finishes it. The program and then the
+      # uninstaller are removed after everything else, and the entry goes with
+      # the uninstaller, before the folder, so it never lists an uninstaller that
+      # is not there. A process with its working directory in bin holds that
+      # folder, which fails the removal once the program and share are gone. One
+      # with it in the install folder fails the removal of the folder itself,
+      # once the uninstaller and the entry are gone, which leaves an empty folder
+      # that only the installer's -Uninstall removes. A file in share opened
+      # without sharing its deletion fails the removal before the program or the
+      # uninstaller is touched. Each stop names the entry that could not be
+      # removed. The holder is a Windows PowerShell that writes a file once it is
+      # running, since it holds its working directory only from then. It uses no
+      # cmdlet, as Windows PowerShell started from PowerShell 7 inherits a module
+      # path it cannot load cmdlets from.
+      - name: An uninstall that stops partway is finished by running it again
+        run: |
+          $root = Join-Path $env:LOCALAPPDATA 'Programs\nova-nix'
+          $program = Join-Path $root 'bin\nova-nix.exe'
+          $share = Join-Path $root 'share'
+          $uninstaller = Join-Path $root 'uninstall.ps1'
+          $listed = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\nova-nix'
+          $holderShell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+          $holderReady = Join-Path $env:RUNNER_TEMP 'holder-ready'
+          $holderLifeMilliseconds = 600000
+          $holderStartLimitSeconds = 60
+          $holderPollMilliseconds = 100
+          $holderCommand = "[System.IO.File]::WriteAllText('$holderReady', 'ready'); [System.Threading.Thread]::Sleep($holderLifeMilliseconds)"
+          $holderEncoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($holderCommand))
+
+          # What the uninstall stopped with, and nothing when it went through.
+          function Get-Stop([string]$Remover) {
+            $stop = $null
+            try {
+              if ($Remover -eq 'the installer') { & '.\install.ps1' -Uninstall | Out-Null } else { & $uninstaller | Out-Null }
+            } catch {
+              $stop = $_.Exception.Message
+            }
+            return $stop
+          }
+
+          function Start-Holder([string]$WorkingDirectory) {
+            if (Test-Path -LiteralPath $holderReady) { Remove-Item -LiteralPath $holderReady }
+            $holder = Start-Process -FilePath $holderShell -ArgumentList '-NoProfile', '-EncodedCommand', $holderEncoded -WorkingDirectory $WorkingDirectory -WindowStyle Hidden -PassThru
+            $clock = [System.Diagnostics.Stopwatch]::StartNew()
+            while (-not (Test-Path -LiteralPath $holderReady)) {
+              if ($holder.HasExited -or $clock.Elapsed.TotalSeconds -gt $holderStartLimitSeconds) {
+                if (-not $holder.HasExited) { $holder.Kill() }
+                throw 'the process that holds the folder did not start'
+              }
+              Start-Sleep -Milliseconds $holderPollMilliseconds
+            }
+            return $holder
+          }
+
+          foreach ($hold in 'a process in bin', 'a process in the install folder', 'a file in share') {
+            foreach ($stopper in 'the installer', 'the uninstaller') {
+              foreach ($finisher in 'the installer', 'the uninstaller') {
+                # The install folder is left empty, with no uninstaller to run.
+                if ($hold -eq 'a process in the install folder' -and $finisher -eq 'the uninstaller') { continue }
+                $name = "$hold, stopped by $stopper and finished by $finisher"
+                & '.\install.ps1' -From $env:RELEASE_DIR
+                $files = @(Get-ChildItem -LiteralPath $share -Recurse -File)
+                if ($files.Count -eq 0) { throw "${name}: the release has no file in share" }
+                $held = @{ 'a process in bin' = (Join-Path $root 'bin'); 'a process in the install folder' = $root; 'a file in share' = $files[0].FullName }[$hold]
+                $holder = $null
+                $stream = $null
+                try {
+                  if ($hold -eq 'a file in share') {
+                    $stream = [System.IO.File]::Open($held, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+                  } else {
+                    $holder = Start-Holder -WorkingDirectory $held
+                  }
+                  $stop = Get-Stop $stopper
+                  if ($null -eq $stop) { throw "${name}: the uninstall went through what holds the install" }
+                  Write-Host "${name}: stopped with: $stop"
+                  if ($stop.IndexOf("$held could not be removed", [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { throw "${name}: the uninstall did not stop at ${held}: $stop" }
+                  if ($hold -eq 'a process in the install folder') {
+                    if (Test-Path -LiteralPath $uninstaller) { throw "${name}: the uninstaller was left" }
+                    if (Test-Path -LiteralPath $listed) { throw "${name}: the entry outlived the uninstaller" }
+                    if (@(Get-ChildItem -LiteralPath $root -Force).Count -ne 0) { throw "${name}: the folder was not emptied" }
+                  } else {
+                    if (-not (Test-Path -LiteralPath $uninstaller -PathType Leaf)) { throw "${name}: the uninstaller went before the rest" }
+                    if (-not (Test-Path -LiteralPath $listed)) { throw "${name}: the entry went before the uninstaller" }
+                    if ($hold -eq 'a process in bin') {
+                      if (Test-Path -LiteralPath $program) { throw "${name}: the program was left, though only bin was held" }
+                      if (Test-Path -LiteralPath $share) { throw "${name}: share was left, though only bin was held" }
+                    } elseif (-not (Test-Path -LiteralPath $program -PathType Leaf)) {
+                      throw "${name}: the program went before share, which was held"
+                    }
+                  }
+                } finally {
+                  if ($null -ne $holder) {
+                    if (-not $holder.HasExited) { $holder.Kill() }
+                    $holder.WaitForExit()
+                  }
+                  if ($null -ne $stream) { $stream.Dispose() }
+                }
+                $again = Get-Stop $finisher
+                if ($null -ne $again) { throw "${name}: running it again stopped with: $again" }
+                if (Test-Path -LiteralPath $root) { throw "${name}: running it again left $root" }
+                if (Test-Path -LiteralPath $listed) { throw "${name}: running it again left the entry" }
+              }
+            }
+          }
+
       # A host that runs a script one statement at a time gives each function
       # only its own statement, so the installer cannot read its own text. Each
       # statement runs through Invoke-Expression here, as such a host runs it.
