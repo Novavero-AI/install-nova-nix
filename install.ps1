@@ -111,6 +111,10 @@ $NovaNixHomepage = 'https://github.com/Novavero-AI/nova-nix'
 # program that runs it, relative to the system folder.
 $NovaNixUninstallerName = 'uninstall.ps1'
 $NovaNixUninstallShell = 'WindowsPowerShell\v1.0\powershell.exe'
+# What tells a copy of this script from any other file: the function that runs
+# it. The uninstaller every earlier release kept in an install holds it, and an
+# install is recognised by it, so it never changes.
+$NovaNixInstallerMarker = 'function Invoke-InstallerAction'
 # The parameters this script declares, which identify it among the script blocks
 # around it.
 $NovaNixInstallerParameters = @('Version', 'From', 'StoreOnly', 'Uninstall', 'RemoveStore')
@@ -595,26 +599,137 @@ function Get-EntryAttribute([string]$Path) {
 # could make that swap, unless this user has shared that folder. An entry that
 # something else may change is removed with [NovaNix.Entry]::Remove instead,
 # which takes that entry and nothing below it.
+#
+# The entries in Last go after everything else in their folder, in the order
+# Last lists them, and so does a folder that holds one, so that a removal that
+# stops partway has taken the rest first and leaves them, and the folders above
+# them, for the next run to finish. OnEmptied runs once everything in the folder
+# at Path is gone and before the folder is, for a caller that must act at the
+# moment only that folder is left. It does not run for a link, which has nothing
+# in it to remove, nor for a folder below Path.
 function Remove-Tree {
     [CmdletBinding(SupportsShouldProcess)]
-    param([Parameter(Mandatory)][string]$Path)
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [string[]]$Last = @(),
+        [scriptblock]$OnEmptied
+    )
 
     if (-not $PSCmdlet.ShouldProcess($Path, 'Remove')) {
         return
     }
     $attributes = Get-EntryAttribute $Path
     if (($attributes -band $FileAttributeDirectory) -and -not ($attributes -band $FileAttributeReparsePoint)) {
-        foreach ($child in [System.IO.Directory]::GetFileSystemEntries($Path)) {
-            Remove-Tree -Path $child
+        $children = [System.IO.Directory]::GetFileSystemEntries($Path)
+        if ($Last.Count -gt 0) {
+            $children = @(Get-RemovalOrder -Children $children -Last $Last)
+        }
+        foreach ($child in $children) {
+            Remove-Tree -Path $child -Last $Last
+        }
+        if ($null -ne $OnEmptied) {
+            & $OnEmptied
         }
     }
     [NovaNix.Entry]::Remove($Path)
 }
 
-function Test-Install([string]$Path) {
+# The entries of a folder in the order they are removed: those that hold none of
+# the Last entries, then those that hold one, in the order Last lists them. The
+# listing's own order, which the file system does not promise, decides only the
+# order of the entries that hold none.
+function Get-RemovalOrder([string[]]$Children, [string[]]$Last) {
+    $held = [System.Collections.Generic.List[string]]::new()
+    foreach ($entry in $Last) {
+        foreach ($child in $Children) {
+            if ((Test-EntryWithin -Entry $entry -Path $child) -and -not $held.Contains($child)) {
+                $held.Add($child)
+            }
+        }
+    }
+    $rest = @($Children | Where-Object { -not $held.Contains($_) })
+    return @($rest) + @($held)
+}
+
+# Whether an entry is the path or inside it, without regard to case, as Windows
+# does not tell it apart.
+function Test-EntryWithin([string]$Entry, [string]$Path) {
+    return $Entry.Equals($Path, [System.StringComparison]::OrdinalIgnoreCase) -or
+        $Entry.StartsWith("$Path\", [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+# Whether two paths name the same directory, as the installer compares two:
+# without regard to case, to the separators used, or to a separator at the end,
+# and with no link followed. The characters are compared one by one, as a file
+# system compares names, and not by culture as -eq does.
+function Test-SameDirectory([string]$Left, [string]$Right) {
+    $cleanLeft = $Left.Replace('/', '\').TrimEnd('\')
+    $cleanRight = $Right.Replace('/', '\').TrimEnd('\')
+    return [string]::Equals($cleanLeft, $cleanRight, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+# Whether a path is in a list of paths, each compared as text, character by
+# character and without regard to case, as Test-SameDirectory compares.
+function Test-PathInList([string]$Path, [string[]]$List) {
+    foreach ($entry in $List) {
+        if ([string]::Equals($entry, $Path, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $true
+        }
+    }
+    return $false
+}
+
+# Whether a file is a copy of this script, which is what an install keeps as its
+# uninstaller. Any copy is, wherever it is saved, so it says nothing about the
+# folder it is in.
+function Test-KeptUninstaller([string]$Path) {
+    return (Test-Path -LiteralPath $Path -PathType Leaf) -and
+        [System.IO.File]::ReadAllText($Path).Contains($NovaNixInstallerMarker)
+}
+
+# Whether the list of installed apps has an entry for the install in a folder.
+function Test-Registered([string]$Folder) {
+    $location = Get-RegisteredRoot
+    return ($null -ne $location) -and (Test-SameDirectory $location $Folder)
+}
+
+# Whether a folder is an install: it holds the program, or the uninstaller the
+# install keeps, which a removal that stopped partway leaves, so that running the
+# uninstall again finishes it. Any copy of this script saved as uninstall.ps1 is
+# an uninstaller as far as its text goes, and any folder can hold a
+# bin\nova-nix.exe of its own, so when the script that runs is that file (Kept)
+# the list of installed apps must name the folder as well, or a copy saved among
+# someone's files would remove them. An install whose entry could not be written
+# is finished by the installer's -Uninstall, which only looks in the folder under
+# LOCALAPPDATA that installs go to, and not by its kept copy.
+function Test-Install([string]$Path, [switch]$Kept) {
     $item = Get-Item -LiteralPath $Path -Force
-    return ($item -is [System.IO.DirectoryInfo]) -and -not (Test-Link $item) -and
-        (Test-Path -LiteralPath (Join-Path $Path 'bin\nova-nix.exe') -PathType Leaf)
+    if (($item -isnot [System.IO.DirectoryInfo]) -or (Test-Link $item)) {
+        return $false
+    }
+    if ($Kept -and -not (Test-Registered $Path)) {
+        return $false
+    }
+    return (Test-Path -LiteralPath (Join-Path $Path 'bin\nova-nix.exe') -PathType Leaf) -or
+        (Test-KeptUninstaller (Join-Path $Path $NovaNixUninstallerName))
+}
+
+# Removes the install in the install directory: everything else, then the
+# program, then the uninstaller, so that a removal that stops partway leaves a
+# folder Test-Install still recognises, for the uninstall to finish. The entry in
+# the list of installed apps, which runs the uninstaller, goes once the
+# uninstaller has and before the folder does, so that a folder that cannot be
+# removed, because a process has it as its working directory, is left empty and
+# unlisted, and the installer's -Uninstall removes it.
+function Remove-Install {
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+
+    if (-not $PSCmdlet.ShouldProcess($NovaNixRoot, 'Remove')) {
+        return
+    }
+    $last = @((Join-Path $NovaNixRoot 'bin\nova-nix.exe'), (Join-Path $NovaNixRoot $NovaNixUninstallerName))
+    Remove-Tree -Path $NovaNixRoot -Last $last -OnEmptied { Unregister-NovaNix }
 }
 
 # Whether a path is a folder with nothing in it, which has nothing to protect:
@@ -627,8 +742,8 @@ function Test-EmptyFolder([string]$Path) {
 
 # Refuses to go on when the install directory holds something else, before
 # anything is downloaded or changed.
-function Assert-InstallRoot([string]$Refusal) {
-    if ((Test-Path -LiteralPath $NovaNixRoot) -and -not (Test-Install $NovaNixRoot) -and -not (Test-EmptyFolder $NovaNixRoot)) {
+function Assert-InstallRoot([string]$Refusal, [switch]$Kept) {
+    if ((Test-Path -LiteralPath $NovaNixRoot) -and -not (Test-Install $NovaNixRoot -Kept:$Kept) -and -not (Test-EmptyFolder $NovaNixRoot)) {
         throw "$NovaNixRoot $Refusal"
     }
 }
@@ -762,15 +877,15 @@ function Write-UserPath([string]$Value) {
 function Add-UserPath([string]$Directory) {
     $current = Read-UserPath
     $expanded = [Environment]::ExpandEnvironmentVariables($Directory)
-    $present = @($current -split ';' | Where-Object { [Environment]::ExpandEnvironmentVariables($_) -eq $expanded })
-    if ($present.Count -gt 0) {
+    $listed = @($current -split ';' | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_) })
+    if (Test-PathInList -Path $expanded -List $listed) {
         Write-Step "$Directory is already in your user Path"
     } else {
         $updated = if ($current) { "$Directory;$current" } else { $Directory }
         Write-UserPath $updated
         Write-Step "Added $Directory to your user Path"
     }
-    if (-not (@($env:Path -split ';') -contains $expanded)) {
+    if (-not (Test-PathInList -Path $expanded -List @($env:Path -split ';'))) {
         $env:Path = "$expanded;$env:Path"
     }
 }
@@ -785,17 +900,17 @@ function Remove-UserPath {
         return
     }
     $entries = @((Read-UserPath) -split ';')
-    $kept = @($entries | Where-Object { $Directories -notcontains $_ })
+    $kept = @($entries | Where-Object { -not (Test-PathInList -Path $_ -List $Directories) })
     if ($kept.Count -ne $entries.Count) {
         Write-UserPath ($kept -join ';')
         foreach ($directory in $Directories) {
-            if ($entries -contains $directory) {
+            if (Test-PathInList -Path $directory -List $entries) {
                 Write-Step "Removed $directory from your user Path"
             }
         }
     }
     $expanded = @($Directories | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_) })
-    $env:Path = (@($env:Path -split ';') | Where-Object { $expanded -notcontains $_ }) -join ';'
+    $env:Path = (@($env:Path -split ';') | Where-Object { -not (Test-PathInList -Path $_ -List $expanded) }) -join ';'
 }
 
 # ---------------------------------------------------------------------------
@@ -1546,20 +1661,29 @@ function Register-NovaNix([string]$Release) {
     Write-Step 'Added nova-nix to the list of installed apps'
 }
 
-# Removes the entry for the install in $NovaNixRoot, whether or not the folder
-# is still there, so one left behind by a folder deleted by hand goes too. An
-# entry for an install somewhere else is that install's, and stays.
-function Unregister-NovaNix {
+# The folder the entry in the list of installed apps names as the install's, and
+# nothing where there is no entry.
+function Get-RegisteredRoot {
     $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($NovaNixUninstallKey)
     if ($null -eq $key) {
         return
     }
     try {
-        $location = [string]$key.GetValue('InstallLocation')
+        return [string]$key.GetValue('InstallLocation')
     } finally {
         $key.Close()
     }
-    if ($location -ne $NovaNixRoot) {
+}
+
+# Removes the entry for the install in $NovaNixRoot, whether or not the folder
+# is still there, so one left behind by a folder deleted by hand goes too. An
+# entry for an install somewhere else is that install's, and stays.
+function Unregister-NovaNix {
+    $location = Get-RegisteredRoot
+    if ($null -eq $location) {
+        return
+    }
+    if (-not (Test-SameDirectory $location $NovaNixRoot)) {
         Write-Step "Left the entry for the install in '$location' in the list of installed apps"
         return
     }
@@ -1653,8 +1777,8 @@ function Install-NovaNix([string]$Version, [string]$From) {
 
 # Everything that can refuse runs before anything is removed, so a refusal
 # leaves the install as it was.
-function Uninstall-NovaNix([switch]$RemoveStore) {
-    Assert-InstallRoot 'does not hold a nova-nix install; leaving it in place'
+function Uninstall-NovaNix([switch]$RemoveStore, [switch]$Kept) {
+    Assert-InstallRoot 'does not hold a nova-nix install; leaving it in place' -Kept:$Kept
     if ($RemoveStore) {
         Assert-ExistingStoreOwned
     }
@@ -1662,7 +1786,7 @@ function Uninstall-NovaNix([switch]$RemoveStore) {
     Remove-UserPath -Directories @((Join-Path $NovaNixRoot 'bin'), $NovaNixProfileBin)
 
     if (Test-Path -LiteralPath $NovaNixRoot) {
-        Remove-Tree -Path $NovaNixRoot
+        Remove-Install
         Write-Step "Removed $NovaNixRoot"
     } else {
         Write-Step "nova-nix is not installed in $NovaNixRoot"
@@ -1767,7 +1891,7 @@ function Invoke-InstallerAction([string]$Version, [string]$From, [switch]$StoreO
     }
 
     if ($Uninstall) {
-        Uninstall-NovaNix -RemoveStore:$RemoveStore
+        Uninstall-NovaNix -RemoveStore:$RemoveStore -Kept:($null -ne $kept)
     } else {
         Install-NovaNix -Version $Version -From $From
     }
