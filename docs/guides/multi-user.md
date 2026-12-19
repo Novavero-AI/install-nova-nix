@@ -11,6 +11,9 @@ nova-nix for the current user only.
 - `sudo`. Run the installer as yourself, not with `sudo`: it asks for your
   password when a step needs root.
 - nova-nix 0.15.0.0 or newer. An older `--version` is refused.
+- `curl`, in `/usr/bin` or `/bin`, unless you give the release's folder with
+  `--from`: root downloads the release itself, so that what it unpacks is not a
+  file one of your processes could have replaced.
 - Linux: systemd, SELinux not enforcing, and the shadow tools (`groupadd`,
   `useradd`, `usermod`, `userdel` and `groupdel`) and `getent`. The daemon runs
   as a systemd service, and the installer writes no SELinux policy for it.
@@ -26,7 +29,11 @@ nova-nix for the current user only.
 curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.sh | sh -s -- --daemon
 ```
 
-Everything that can refuse does so before the first change. `--version` and
+The installer looks at the machine and refuses what that shows before it changes
+anything. What you could change until `/nix` is root's, it can only judge once
+it is, so it takes `/nix` first, as the next section describes. A refusal after
+that leaves `/nix` root's, with its record, and running the installer again, or
+`--uninstall --daemon`, goes on from there or gives `/nix` back. `--version` and
 `--from` work as the README's
 [table](../../README.md#versions-and-upgrades) describes, and `--daemon` does not
 go with `--store-only`.
@@ -40,7 +47,10 @@ $ nova-nix eval --expr '1 + 2'
 
 ## What it sets up
 
-- **The program**, in `/nix/var/nova-nix`, which only root can change.
+- **The program**, in `/nix/var/nova-nix`, which only root can change. Root
+  fetches the release and its `SHA256SUMS` into a directory only root can enter,
+  or copies them from `--from`, and checks the archive there before it unpacks
+  it.
 - **The build users**: the group `nixbld` and the users in it, 32 of them, each
   also a member of the group. On Linux they are `nixbld1` to `nixbld32`,
   uids 30001 to 30032, in gid 30000, with their passwords locked. On macOS they
@@ -82,13 +92,28 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero
 curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.sh | sh -s -- --daemon
 ```
 
-The second command gives the store, and everything in it, to root, so what you
-built stays, and clears the ACL entries on what it gives. It takes `/nix` and what
-the daemon keeps in it for root first, and checks them again once they are root's.
-A store that another account owns, or that upstream Nix manages, is refused. So is
-a `/nix` that is root's and holds more than an empty directory, unless the record,
-the service, the program or the build users show that this installer made it
-root's. A run that stops partway is finished by running it again.
+The second command gives the store, and everything in it that is yours, to root,
+so what you built stays, and clears the ACL entries on what it gives. It takes
+`/nix`, what the daemon keeps in it and everything else in `/nix` outside the
+store for root first, with no write bit for group or other and no set-id bit, and
+checks them again once they are root's. Changing only what you own, it does not
+change a file of the system's that a hard link in the store names.
+
+These are refused, and the message names the entry: a store that another account
+owns, or that upstream Nix manages; a link, a socket or a pipe of yours, or
+another account's entry, in `/nix` outside the store; a file in the store that
+sets a user or group id and is not yours; a file of root's in the store with more
+than one name, which the first run cannot tell from a hard link to a file of the
+system's; and a mount inside `/nix`, which is refused even where it is yours.
+Remove the entry, then run the installer again. A `/nix` that is root's and holds
+more than an empty directory is refused too, unless the record, the service, the
+program or the build users show that this installer made it root's, and the
+message says what to do about each case.
+
+A run that stops after `/nix` is recorded is finished by running the installer
+again. One that is killed between giving `/nix` to root and writing the record
+leaves a root's `/nix` the next run refuses, and the message gives the command
+that writes the record.
 
 ## Upgrade
 
@@ -127,13 +152,16 @@ commands and settings.
 
 ## Change its settings
 
-The daemon reads `/etc/nix/nix.conf`. Create or edit it as root, then restart the
-daemon, with `sudo systemctl restart nova-nix-daemon` on Linux or
-`sudo launchctl kickstart -k system/ai.novavero.nova-nix.daemon` on macOS. The
-installer refuses a `/etc/nix` or a `nix.conf` that an account other than root can
-change, and one that sets `build-users-group` to anything but `nixbld`. It reads
-the files that `include` and `!include` lines name as the daemon does, and refuses
-one that an account other than root can change.
+The daemon reads `/etc/nix/nix.conf`, then `/etc/xdg/nix/nix.conf`, then root's
+own `~/.config/nix/nix.conf`, and a later file overrides an earlier one. Create or
+edit one as root, then restart the daemon, with `sudo systemctl restart
+nova-nix-daemon` on Linux or `sudo launchctl kickstart -k
+system/ai.novavero.nova-nix.daemon` on macOS. The installer reads these files and
+the files that `include` and `!include` lines name as the daemon does, and
+refuses one that is a link, one that an account other than root can change, one
+in a directory an account other than root can change, and a file that is not
+there where such an account could make it. It also refuses one that sets
+`build-users-group` to anything but `nixbld`.
 
 ## Uninstall
 
@@ -148,4 +176,6 @@ to remove the store too, and on macOS its volume. `--uninstall` without
 without `--daemon` is refused on a machine that has one. With `--daemon` it
 refuses, and changes nothing, where upstream Nix manages `/nix/store`, and where a
 root-owned `/nix` that holds more than an empty directory shows no sign that this
-installer made it. A run that stops partway is finished by running it again.
+installer made it. A run that stops partway, once the record is written, is
+finished by running it again. What `/nix` holds outside the store that the daemon
+does not keep stays, and is root's.

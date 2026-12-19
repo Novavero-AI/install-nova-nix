@@ -51,7 +51,7 @@ daemon_dirs='var var/nix var/nix/daemon-socket var/nix/userpool'
 # daemon, and how far it got: converting while an install has taken /nix and is
 # not done, installed once its daemon ran and settled, and removing once an
 # uninstall has begun taking it apart. It stays until /nix is given back or
-# removed, so that a run that stops anywhere between is found by it, and a /nix
+# removed, so that a run that stops after it is written is found by it, and a /nix
 # that is root's for another reason is not taken for this installer's. A program
 # under /nix is this installer's to put back only when the record says
 # installed.
@@ -1547,21 +1547,26 @@ remove_user_state() {
 # daemon runs for them runs as one of the build users, never as them or as
 # root.
 #
-# Everything that can refuse for what the machine holds runs before the first
-# change, and each change can be made again, so a run that stops partway is
-# finished by running it again. Where /nix or a directory the daemon keeps its
-# state in is this user's, root then takes it, before anything is read from it to
-# decide or given to anyone, and looks again at what only root can change, so
-# nothing this user puts there afterwards is reached. A failure does not undo the
-# build users, the store's owner or the startup file lines, which are harmless
-# and which a run again completes. It does undo the program: the previous one is
-# put back with its service definition, and started if it was running, when the
-# record says this installer installed it; a program of no such record is
-# removed. A daemon that does not answer a
-# client, or does not stay up, is a failure, so a program that cannot run does
-# not replace one that can. With the release, the service definition and the
-# daemon as they should be, running it again leaves the program and the service
-# as they are and does not start the daemon again.
+# What the machine holds is looked at first, and what that shows to be refused
+# is refused before the first change. What this user could change until /nix is
+# root's can only be judged once it is: where /nix, a directory the daemon keeps
+# its state in or anything else in /nix outside the store is this user's, root
+# takes it next, before anything is read from it to decide or given to anyone,
+# and looks again at what only root can change. A refusal then leaves /nix
+# root's with its record, and a run again, or the uninstall, goes on from there.
+# Each change is one that a later run makes again or finds made, so a run that
+# stops after the record is written is finished by running it again; one that is
+# killed between giving /nix to root and writing the record is refused by the
+# next, which says how to write the record. A failure does not undo the build
+# users, the store's owner or the startup file lines, which are harmless and
+# which a run again completes. It does undo the program: the previous one is put
+# back with its service definition, and started if it was running, and disabled
+# again if it was, when the record says this installer installed it; a program of
+# no such record is removed. A daemon that does not answer a client, or does not
+# stay up, is a failure, so a program that cannot run does not replace one that
+# can. With the release, the service definition and the daemon as they should be,
+# running it again leaves the program and the service as they are and does not
+# start the daemon again.
 
 # The path of the system tool $1, found in the directories root's tools are in,
 # some of which a user's PATH leaves out. Root is given a tool by this path, so
@@ -2115,13 +2120,24 @@ EOF
 # its pool of build users in must be root's, since a user who could change them
 # could stand in for the daemon.
 #
+# The same holds for everything else in /nix outside the store, the state the
+# daemon reads and runs as root: it is root's afterwards, and a link, a socket or
+# a pipe of this user's, another account's entry or a mount in /nix is refused.
+# In a store that is not root's yet, a file that sets a user or group id and is not
+# this user's is refused, and so, in the first look at it, is a root's file that
+# has another name, a hard link, which the take would otherwise serve to every
+# account. The take changes only what this user owns, so it does not reach a
+# file of the system's through a hard link made while it runs.
+#
 # Until /nix and those directories are root's, this user can replace what is in
-# them with a link or a program of their own, so each is looked at twice: once to
-# refuse what cannot be taken, which changes nothing, and again once freeze_nix
-# has made them root's, which is the look that counts. What is given to root
-# loses its ACL entries, which stay when the owner changes and, on a directory
-# this user owned, can let this user go on changing what root keeps in it, and is
-# looked at again afterwards for anything that came into it in the meantime.
+# them with a link or a program of their own, so /nix and the directories are
+# looked at twice: once to refuse what cannot be taken, which changes nothing,
+# and again once freeze_nix has made them root's, which is the look that counts.
+# What is given to root loses its ACL entries, which stay when the owner changes
+# and, on a directory this user owned, can let this user go on changing what root
+# keeps in it, and is looked at again afterwards for anything that came into it in
+# the meantime. The store is given to root after that second look, and looked at
+# once more afterwards.
 
 # Dies unless the store in directory $1, which holds a store, is the daemon's or
 # is on its way to being. The owner of $1 is in owner. A build's own directories,
@@ -3582,9 +3598,12 @@ install_daemon() {
 #
 # What the install made is removed, and the store is handed back to the user
 # who runs this, who may then install nova-nix for one user, or removed with
-# --remove-store. Every step can be made again, so a run that stops partway is
-# finished by running it again. An account, a startup file line or a
-# directory that this installer did not make is left, and named.
+# --remove-store. Each step finds what an earlier run did and goes on, so a run
+# that stops partway, once the record is written, is finished by running it
+# again. An
+# account, a startup file line or a directory that this installer did not make
+# is left, and named; so is what /nix holds outside the store that the daemon does
+# not keep, which stays root's.
 
 # Whether this machine holds anything an install for every user makes: its
 # service, program or record, what an install that stopped partway left, a build
@@ -3844,13 +3863,14 @@ remove_daemon_store_linux() {
   fi
 }
 
-# The order is the checks, which refuse before anything changes, then /nix and
-# the directories the daemon keeps its state in, taken for root and recorded, and
-# the checks again on what only root can change; then the service, the store, the
-# startup file lines, the build users, the program and the daemon's state. The
-# record is the last to go, after /nix is given back to this user, or before it is
-# removed with the store, so that a run that stops anywhere before it is found by
-# it and finished by running this again. Where upstream Nix manages the store this
+# The order is the checks, which refuse before anything changes what they can
+# tell, then /nix, the directories the daemon keeps its state in and the rest of
+# /nix outside the store, taken for root and recorded, and the checks again on
+# what only root can change; then the service, the store, the startup file lines,
+# the build users, the program and the daemon's state. The record is the last to
+# go, after /nix is given back to this user, or before it is removed with the
+# store, so that a run that stops before it, once it is written, is found by it
+# and finished by running this again. Where upstream Nix manages the store this
 # refuses before anything changes: upstream makes the same build users and group,
 # which are traces of an install for every user though they are not this
 # installer's, and the store is not this installer's to hand back or remove. A
