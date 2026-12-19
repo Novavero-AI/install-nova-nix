@@ -1502,6 +1502,16 @@ jobs:
             esac
           }
 
+          # Makes a socket at each path given, as a daemon that was killed leaves
+          # one: bound, with nothing listening, and left in place when the
+          # process ends.
+          plant_socket() {
+            for path in "$@"; do
+              perl -MIO::Socket::UNIX -e 'IO::Socket::UNIX->new(Local => $ARGV[0], Type => SOCK_STREAM, Listen => 1) or die "$!"' "${path}"
+              [ -S "${path}" ] || fail "${path} is not a socket"
+            done
+          }
+
           # Prints each of the files and directories under the paths given that
           # holds an ACL entry.
           acls_in() {
@@ -2044,7 +2054,7 @@ jobs:
           [ -d "${victim}/nix/daemon-socket" ] || fail "what the link led to was removed"
           rm /nix/var
           mkdir -p /nix/var/nix/daemon-socket
-          touch /nix/var/nix/daemon-socket/socket
+          plant_socket /nix/var/nix/daemon-socket/socket
           sh install.sh --uninstall --daemon
           no_daemon_traces
           [ ! -e /nix/var ] || fail "/nix/var is still there: $(ls -A /nix/var)"
@@ -2269,7 +2279,8 @@ jobs:
       # the middle of giving the store away leaves it, and the run finishes the
       # job. The runner has put an ACL entry on /nix, the store, a directory
       # the daemon keeps its state in and a file in the store, and the install
-      # clears each.
+      # clears each. A single-user daemon of the runner's left a socket in the
+      # daemon's directory and a lock in its pool, which the install removes.
       - name: Install ${{ env.FLOOR }} for every user
         run: |
           set -euo pipefail
@@ -2283,6 +2294,9 @@ jobs:
           chmod 777 /nix/var/nix/profiles/per-user
           plant_acls /nix /nix/store /nix/var /nix/var/nix /nix/var/nix/profiles/per-user "${kept}" "${MARKER}"
           [ -n "$(acls_in /nix)" ] || fail "no ACL entry was put on /nix"
+          mkdir -p /nix/var/nix/daemon-socket /nix/var/nix/userpool
+          plant_socket /nix/var/nix/daemon-socket/socket /nix/var/nix/daemon-socket/left-over
+          echo left > /nix/var/nix/userpool/left-over
           write_record converting
           sudo chown 0:0 /nix
           sh install.sh --daemon --version "${FLOOR}" 2>&1 | tee "${RUNNER_TEMP}/install.log"
@@ -2297,6 +2311,9 @@ jobs:
           expect_status "${MARKER}" "root:${root_group} 444"
           expect_status "${kept}" "root:${root_group} 755"
           expect_status "$(dirname "${kept}")" "root:${root_group} 755"
+          [ ! -e /nix/var/nix/daemon-socket/left-over ] || fail "the runner's socket was left in the daemon's directory"
+          [ ! -e /nix/var/nix/userpool/left-over ] || fail "the runner's lock was left in the pool"
+          expect_status "${socket}" "root:${root_group} 666"
           # A removal leaves what the daemon does not keep, which is root's now.
           sudo rm -r /nix/var/nix/profiles
 

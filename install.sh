@@ -41,12 +41,14 @@ root_uid=0
 daemon_min_version=0.15.0.0
 daemon_root=${nix_root}/var/nova-nix
 daemon_bin=${daemon_root}/bin
-socket_dir=${system_state}/daemon-socket
+socket_rel=var/nix/daemon-socket
+pool_rel=var/nix/userpool
+socket_dir=${nix_root}/${socket_rel}
 socket=${socket_dir}/socket
-pool_dir=${system_state}/userpool
+pool_dir=${nix_root}/${pool_rel}
 # The directories under /nix the daemon keeps its state in, parent first, which
 # must be root's before it runs.
-daemon_dirs='var var/nix var/nix/daemon-socket var/nix/userpool'
+daemon_dirs="var var/nix ${socket_rel} ${pool_rel}"
 # The file in /nix that records that this installer made /nix root's, for the
 # daemon, and how far it got: converting while an install has taken /nix and is
 # not done, installed once its daemon ran and settled, and removing once an
@@ -2222,9 +2224,13 @@ state_find() {
 # user $2 owns, or that is not a file or a directory and is not root's, which
 # are the only kinds the take gives to root: a link, a socket or a pipe of this
 # user's is somewhere root would be led to or could be answered from. Nothing
-# when there is none. Fails when part of it cannot be read.
+# when there is none. What is in the directories of the daemon's socket and its
+# pool of build users is left out, since a single-user daemon of this user's
+# leaves a socket there, and the install removes what is not root's in them.
+# Fails when part of it cannot be read.
 first_state_foreign() {
-  state_find "$1" \( \( ! -user "${root_uid}" ! -user "$2" \) \
+  state_find "$1" \( -path "$1/${socket_rel}/*" -o -path "$1/${pool_rel}/*" \) -prune -o \
+    \( \( ! -user "${root_uid}" ! -user "$2" \) \
     -o \( ! -user "${root_uid}" ! -type f ! -type d \) \) -print -quit
 }
 
@@ -2553,25 +2559,27 @@ check_store_taken() {
 
 # Makes directory $1, in a directory that is root's already, root's and open to
 # everyone to enter, as it must be for the daemon to keep its socket in it where
-# every user can reach it. A directory that is there was taken by freeze_nix.
-# What this user left in the daemon's socket directory or its pool is removed: it
-# holds a socket or locks, which a single-user install's daemon left, or a user
-# put there to pass for the daemon's.
+# every user can reach it. A directory that is there was taken by freeze_nix,
+# which emptied the daemon's own of what is not root's.
 make_root_dir() {
   check_plain_dir "$1"
   if [ ! -e "$1" ]; then
     as_root "${mkdir}" -m 0755 "$1" || die "could not create $1"
-    return 0
   fi
-  case $1 in
-    "${socket_dir}" | "${pool_dir}")
-      as_root "${find}" "$1" -mindepth 1 ! -user "${root_uid}" -delete || die "could not clear $1"
-      ;;
-  esac
 }
 
-# Whether directory $1 holds the record of an install for every user: a file
-# root made, which no one else can have made while the directory is root's.
+# Removes what is in directory $1, which is root's, that root does not own: the
+# socket a single-user daemon of this user's left in the daemon's socket
+# directory, or the locks in its pool, which nothing of root's is to be answered
+# by or to take a lock from, or what this user put there to pass for them.
+clear_unowned_entries() {
+  as_root "${find}" "$1" -mindepth 1 -maxdepth 1 ! -user "${root_uid}" -exec "${rm}" -rf {} + \
+    || die "could not clear $1"
+}
+
+# Whether directory $1 holds this installer's record: a file, not a link, that
+# root owns and that has no other name, which no one else could have written or
+# be changing through another.
 daemon_recorded_in() {
   [ -f "$1/${daemon_record_name}" ] && [ ! -L "$1/${daemon_record_name}" ] \
     && [ "$("${stat}" "${stat_flag}" %u "$1/${daemon_record_name}")" = "${root_uid}" ]
@@ -2756,6 +2764,11 @@ freeze_nix() {
   for rel in ${daemon_dirs}; do
     if [ -e "${nix_root}/${rel}" ] || [ -L "${nix_root}/${rel}" ]; then
       freeze_dir "${nix_root}/${rel}"
+    fi
+  done
+  for rel in "${socket_rel}" "${pool_rel}"; do
+    if [ -d "${nix_root}/${rel}" ]; then
+      clear_unowned_entries "${nix_root}/${rel}"
     fi
   done
   freeze_program
