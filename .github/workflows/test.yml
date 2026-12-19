@@ -37,7 +37,14 @@ jobs:
     outputs:
       version: ${{ steps.check.outputs.version }}
       release: ${{ steps.check.outputs.release }}
+      # The oldest release install.ps1 -Daemon installs, which install.ps1
+      # names, and whether the release under test is it or newer, which the
+      # job for -Daemon waits for.
+      floor: ${{ steps.check.outputs.floor }}
+      daemon: ${{ steps.check.outputs.daemon }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
       - id: check
         shell: bash
         env:
@@ -60,6 +67,19 @@ jobs:
             tag=${VERSION}
           fi
           echo "release=${tag#v}" >> "${GITHUB_OUTPUT}"
+          # The floor is the one place install.ps1 names it. The release under
+          # test is it or newer when the floor does not sort after it.
+          floor=$(sed -n "s/^[$]NovaNixDaemonMinVersion = '\([0-9][0-9.]*\)'.*/\1/p" install.ps1)
+          if [[ ! "${floor}" =~ ${release} ]]; then
+            echo "::error::install.ps1 names no release that -Daemon needs"
+            exit 1
+          fi
+          echo "floor=${floor}" >> "${GITHUB_OUTPUT}"
+          if [ "$(printf '%s\n%s\n' "${floor}" "${tag#v}" | sort -V | head -n 1)" = "${floor}" ]; then
+            echo "daemon=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "daemon=false" >> "${GITHUB_OUTPUT}"
+          fi
 
   install:
     name: Install ${{ needs.version.outputs.version }} (${{ matrix.os }})
@@ -4667,3 +4687,737 @@ jobs:
             Write-Error "the task did not finish (last result $($info.LastTaskResult))"; exit 1
           }
           if ((Get-Content -LiteralPath $exit) -ne '0') { Write-Error 'the installer failed as a standard user'; exit 1 }
+
+  # install.ps1 -Daemon on a runner that starts with nothing: the service nova-nix
+  # registers, the store it takes, the program only administrators can change, the
+  # machine Path, a build through the service by the runner and by a user who is
+  # not an administrator, an upgrade in place, the ways it refuses, and an
+  # uninstall that leaves the machine as it was. It runs when the release under
+  # test is the oldest one install.ps1 -Daemon installs, or newer: the version
+  # job reads that release from install.ps1.
+  install-ps1-daemon:
+    name: install.ps1 -Daemon (${{ matrix.shell }})
+    needs: version
+    if: needs.version.outputs.daemon == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        # The installer runs in the shell under test, and the checks run in pwsh.
+        shell: [powershell, pwsh]
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    env:
+      # The oldest release -Daemon installs, installed first so that the release
+      # under test arrives as an upgrade.
+      FLOOR: ${{ needs.version.outputs.floor }}
+      VERSION: ${{ needs.version.outputs.version }}
+      RELEASE: ${{ needs.version.outputs.release }}
+      # Where the build expressions and the standard user's files are, and the
+      # user, who is no administrator and whom nix.conf does not name.
+      WORK: C:\novanix-daemon
+      USER_NAME: novanix-user
+      # How long the user's task has to start, how long it may run, and how often
+      # to look whether it has.
+      TASK_START_SECONDS: 120
+      TASK_TIMEOUT_SECONDS: 900
+      TASK_POLL_SECONDS: 5
+      # LastTaskResult while the task has not started, and while it runs.
+      TASK_NOT_RUN: 267011
+      TASK_RUNNING: 267009
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download ${{ env.RELEASE }}
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $dir = Join-Path $env:RUNNER_TEMP 'release'
+          [void](New-Item -ItemType Directory -Force -Path $dir)
+          $base = "https://github.com/Novavero-AI/nova-nix/releases/download/v$env:RELEASE"
+          Invoke-WebRequest -Uri "$base/nova-nix-windows-x64.zip" -OutFile (Join-Path $dir 'nova-nix-windows-x64.zip')
+          Invoke-WebRequest -Uri "$base/SHA256SUMS" -OutFile (Join-Path $dir 'SHA256SUMS')
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "RELEASE_DIR=$dir"
+
+      # The installer less its last statement, which runs it, for the steps that
+      # replace one of its checks; and what the other steps share: where things
+      # are on a machine that has nova-nix installed for every user, and what to
+      # look at to say that it is.
+      - name: Take the installer's functions and the checks
+        shell: pwsh
+        run: |
+          $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path -LiteralPath install.ps1).Path, [ref]$null, [ref]$null)
+          $statements = @($ast.EndBlock.Statements | ForEach-Object { $_.Extent.Text })
+          $functions = Join-Path $env:RUNNER_TEMP 'functions.ps1'
+          Set-Content -LiteralPath $functions -Value $statements[0..($statements.Count - 2)]
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "FUNCTIONS=$functions"
+          [void](New-Item -ItemType Directory -Force -Path (Join-Path $env:WORK 'out'))
+          $helpers = Join-Path $env:RUNNER_TEMP 'daemon.ps1'
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "HELPERS=$helpers"
+          Set-Content -LiteralPath $helpers -Value @'
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $Root = Join-Path $env:ProgramW6432 'nova-nix'
+          $Exe = Join-Path $Root 'bin\nova-nix.exe'
+          $StoreRoot = 'C:\nix'
+          $Store = 'C:\nix\store'
+          $ServiceName = 'nova-nix'
+          # The virtual account's SID, as nova-nix's own CI gives it. The installer
+          # works it out from the name, so this is what that is checked against.
+          $ServiceSid = 'S-1-5-80-3559003300-525236055-3252912499-3879747958-1619201019'
+          $Administrators = 'S-1-5-32-544'
+          $System = 'S-1-5-18'
+          $ProfileBin = '%USERPROFILE%\.nix-profile\bin'
+          $UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall'
+          $EnvironmentKey = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+          $EventSourceKey = "HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\$ServiceName"
+          # The rights that let an account change an entry, generic ones included.
+          $ChangingRights = [int][System.Security.AccessControl.FileSystemRights]'WriteData, AppendData, WriteExtendedAttributes, DeleteSubdirectoriesAndFiles, WriteAttributes, Delete, ChangePermissions, TakeOwnership' -bor 0x10000000 -bor 0x40000000
+
+          function Get-Installer {
+            return [scriptblock]::Create((Get-Content -Raw -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'install.ps1')))
+          }
+
+          # Runs the installer with the arguments and passes only if it refuses
+          # with a message that holds the text.
+          function Assert-Refused([string]$Expected, [hashtable]$Arguments) {
+            $installer = Get-Installer
+            $refusal = $null
+            try { & $installer @Arguments } catch { $refusal = $_.Exception.Message }
+            # A refusal that nova-nix made leaves its exit status, which the step
+            # would end with.
+            $global:LASTEXITCODE = 0
+            if ($null -eq $refusal) { throw "went ahead with $($Arguments.Keys -join ', ')" }
+            Write-Host "refused: $refusal"
+            if ($refusal -notlike "*$Expected*") { throw "refused for another reason: $refusal" }
+          }
+
+          function Invoke-Native([string]$File, [string[]]$Arguments) {
+            $stdout = Join-Path $env:WORK 'out\native.out'
+            $stderr = Join-Path $env:WORK 'out\native.err'
+            $process = Start-Process -FilePath $File -ArgumentList $Arguments -NoNewWindow -Wait -PassThru `
+              -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+            return [pscustomobject]@{
+              ExitCode = $process.ExitCode
+              Output = ((Get-Content -Raw -LiteralPath $stdout) + '').Trim()
+              Error = ((Get-Content -Raw -LiteralPath $stderr) + '').Trim()
+            }
+          }
+
+          function Get-StorePath([string]$Printed, [string]$Name) {
+            if ($Printed -match "(?<base>[0-9a-df-np-sv-z]{32}-$([regex]::Escape($Name)))") {
+              return Join-Path $Store $Matches['base']
+            }
+            throw "nova-nix printed $Printed, which names no $Name in the store"
+          }
+
+          # Builds a derivation whose builder runs the command in cmd.exe, through
+          # the service with the flags given, and answers its path in the store.
+          function Invoke-DaemonBuild([string]$Name, [string]$Command, [string[]]$Flags = @()) {
+            $expression = Join-Path $env:WORK "$Name.nix"
+            [System.IO.File]::WriteAllText($expression, "derivation { name = `"$Name`"; system = builtins.currentSystem; builder = `"cmd.exe`"; args = [ `"/c`" `"$Command`" ]; }")
+            $built = Invoke-Native $Exe (@('build', '--store', 'daemon', '--no-out-link') + $Flags + @($expression))
+            if ($built.ExitCode -ne 0) { throw "building $Name exited $($built.ExitCode): $($built.Error)" }
+            return Get-StorePath (($built.Output -split "`n")[-1]) $Name
+          }
+
+          function Get-OwnerSid([string]$Path) {
+            return (Get-Acl -LiteralPath $Path).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+          }
+
+          function Get-RuleSid([string]$Path) {
+            return @((Get-Acl -LiteralPath $Path).GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value })
+          }
+
+          # The machine Path as the registry holds it, unexpanded, and what kind of
+          # value it is.
+          function Get-RawMachinePath {
+            $machine = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+            try {
+              $key = $machine.OpenSubKey($EnvironmentKey)
+              try {
+                return [pscustomobject]@{
+                  Value = [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+                  Kind = $key.GetValueKind('Path').ToString()
+                }
+              } finally { $key.Close() }
+            } finally { $machine.Close() }
+          }
+
+          # The keys of the machine's list of installed apps that name nova-nix.
+          function Get-InstalledEntry {
+            $machine = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+            try {
+              $parent = $machine.OpenSubKey($UninstallKey)
+              try {
+                return @($parent.GetSubKeyNames() | Where-Object {
+                    $candidate = $parent.OpenSubKey($_)
+                    try { ([string]$candidate.GetValue('DisplayName')) -like 'nova-nix*' } finally { $candidate.Close() }
+                  } | ForEach-Object {
+                    $candidate = $parent.OpenSubKey($_)
+                    try {
+                      [pscustomobject]@{
+                        Name = $_
+                        DisplayName = [string]$candidate.GetValue('DisplayName')
+                        DisplayVersion = [string]$candidate.GetValue('DisplayVersion')
+                        InstallLocation = [string]$candidate.GetValue('InstallLocation')
+                        UninstallString = [string]$candidate.GetValue('UninstallString')
+                      }
+                    } finally { $candidate.Close() }
+                  })
+              } finally { $parent.Close() }
+            } finally { $machine.Close() }
+          }
+
+          # Nothing of an install is on the machine, and the machine Path is as it
+          # was.
+          function Assert-NothingInstalled([string]$MachinePath) {
+            if (Test-Path -LiteralPath $Root) { throw "$Root was made" }
+            $left = @(Get-ChildItem -LiteralPath $env:ProgramW6432 -Force | Where-Object { $_.Name -like '.nova-nix-*' -or $_.Name -like 'nova-nix.previous-*' })
+            if ($left.Count -ne 0) { throw "left in Program Files: $($left.Name -join ', ')" }
+            if ($null -ne (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) { throw 'a service was registered' }
+            if ((Get-RawMachinePath).Value -cne $MachinePath) { throw 'the machine Path changed' }
+          }
+
+          # Every node of the program is Administrators', and no account but SYSTEM
+          # and Administrators is granted a change to it, so only an administrator
+          # can replace what the service runs.
+          function Assert-ProgramTree {
+            $nodes = @(Get-Item -LiteralPath $Root -Force) + @(Get-ChildItem -LiteralPath $Root -Recurse -Force)
+            foreach ($node in $nodes) {
+              $owner = Get-OwnerSid $node.FullName
+              if ($owner -ne $Administrators) { throw "$($node.FullName) is owned by $owner, not Administrators" }
+              foreach ($rule in (Get-Acl -LiteralPath $node.FullName).GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+                $changes = ([int]$rule.FileSystemRights -band $ChangingRights) -ne 0
+                if ($rule.AccessControlType -eq 'Allow' -and $changes -and @($Administrators, $System) -notcontains $rule.IdentityReference.Value) {
+                  throw "$($node.FullName) lets $($rule.IdentityReference.Value) change it"
+                }
+              }
+            }
+            Write-Host "ok    $($nodes.Count) nodes, all Administrators', changed by no one else"
+            if (-not (Test-Path -LiteralPath (Join-Path $Root 'bin\nova-nix-sandbox.exe') -PathType Leaf)) { throw 'the archive holds no nova-nix-sandbox.exe beside nova-nix.exe' }
+          }
+
+          # Everything an install of the release for every user leaves.
+          function Assert-DaemonInstalled([string]$Release) {
+            $service = Get-CimInstance -ClassName Win32_Service -Filter "Name='$ServiceName'"
+            if ($null -eq $service) { throw "no $ServiceName service" }
+            if ($service.State -ne 'Running') { throw "the service is $($service.State)" }
+            if ($service.StartMode -ne 'Auto') { throw "the service starts as $($service.StartMode)" }
+            if (-not $service.DelayedAutoStart) { throw 'the service does not start delayed' }
+            if ($service.StartName -ne "NT SERVICE\$ServiceName") { throw "the service runs as $($service.StartName)" }
+            $command = '"{0}" daemon --store {1}' -f $Exe, $Store
+            if ($service.PathName -cne $command) { throw "the service runs '$($service.PathName)', not '$command'" }
+            foreach ($group in 'nixbld', 'nixfod') {
+              $members = @(net localgroup $group)
+              if ($LASTEXITCODE -ne 0) { throw "there is no group $group" }
+              if ($members -notcontains "${group}1") { throw "$group has no ${group}1" }
+              net user "${group}1" | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "there is no account ${group}1" }
+            }
+            if (-not (Test-Path -LiteralPath $EventSourceKey)) { throw 'the Event Log has no source for the service' }
+            if ((Get-OwnerSid $StoreRoot) -ne $Administrators) { throw "$StoreRoot is not Administrators'" }
+            if ((Get-RuleSid $StoreRoot) -notcontains $ServiceSid) { throw "$StoreRoot does not name the service" }
+            Write-Host "ok    the service runs as its virtual account, which $StoreRoot names, with its accounts and groups"
+
+            Assert-ProgramTree
+            if ((& $Exe --version) -cne "nova-nix $Release") { throw "the program is not $Release" }
+
+            $path = Get-RawMachinePath
+            if ($path.Kind -ne 'ExpandString') { throw "the machine Path is a $($path.Kind)" }
+            $entries = @($path.Value -split ';')
+            $bin = Join-Path $Root 'bin'
+            foreach ($wanted in $ProfileBin, $bin) {
+              $count = @($entries | Where-Object { $_ -eq $wanted }).Count
+              if ($count -ne 1) { throw "the machine Path holds $wanted $count times" }
+            }
+            if ([array]::IndexOf($entries, $ProfileBin) -ge [array]::IndexOf($entries, $bin)) { throw "the machine Path does not put $ProfileBin ahead of $bin" }
+            # A new terminal's Path is the machine Path and then the user Path.
+            $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+            if ((Get-Command nova-nix).Source -ne $Exe) { throw "a new terminal finds $((Get-Command nova-nix).Source)" }
+            if ((nova-nix --version) -cne "nova-nix $Release") { throw "a new terminal runs $(nova-nix --version)" }
+            Write-Host 'ok    the machine Path holds the profile and the program once each, and a new terminal finds the program'
+
+            $entry = @(Get-InstalledEntry)
+            if ($entry.Count -ne 1) { throw "installed apps lists nova-nix $($entry.Count) times: $($entry.Name -join ', ')" }
+            $uninstaller = Join-Path $Root 'uninstall.ps1'
+            $shell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+            $expected = [ordered]@{
+              DisplayName = 'nova-nix (all users)'
+              DisplayVersion = $Release
+              InstallLocation = $Root
+              UninstallString = "`"$shell`" -NoProfile -ExecutionPolicy Bypass -File `"$uninstaller`" -Uninstall"
+            }
+            foreach ($name in $expected.Keys) {
+              if ($entry[0].$name -cne $expected[$name]) { throw "$name is '$($entry[0].$name)', not '$($expected[$name])'" }
+            }
+            if ((Get-Content -Raw -LiteralPath $uninstaller) -cne (Get-Content -Raw -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'install.ps1'))) { throw 'uninstall.ps1 is not the installer that ran' }
+            Write-Host 'ok    installed apps lists the install once, for every user, with the uninstaller that ran'
+          }
+
+          # Nothing of an install for every user is left but the store, which the
+          # account that ran the uninstall has been given back.
+          function Assert-DaemonRemoved([string]$MachinePath) {
+            Assert-NothingInstalled $MachinePath
+            if (Test-Path -LiteralPath $EventSourceKey) { throw 'the Event Log source is still registered' }
+            # Asked of WMI, which sets no exit status, where net would leave the
+            # status of an account that is not there for the step to end with.
+            foreach ($account in 'nixbld1', 'nixfod1') {
+              if (@(Get-CimInstance -ClassName Win32_UserAccount -Filter "LocalAccount=TRUE AND Name='$account'").Count -ne 0) { throw "the account $account is still there" }
+            }
+            foreach ($group in 'nixbld', 'nixfod') {
+              if (@(Get-CimInstance -ClassName Win32_Group -Filter "LocalAccount=TRUE AND Name='$group'").Count -ne 0) { throw "the group $group is still there" }
+            }
+            if (@(Get-InstalledEntry).Count -ne 0) { throw 'installed apps still lists nova-nix' }
+            if (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName") { throw 'the service is still registered' }
+          }
+
+          # Runs the user's task once more and waits for the record it leaves.
+          function Invoke-UserTask([string]$Phase) {
+            Set-Content -LiteralPath (Join-Path $env:WORK 'phase.txt') -Value $Phase
+            $exit = Join-Path $env:WORK "out\exit-$Phase.txt"
+            Remove-Item -LiteralPath $exit -Force -ErrorAction SilentlyContinue
+            $lastRun = (Get-ScheduledTaskInfo -TaskName $env:USER_NAME).LastRunTime
+            Start-ScheduledTask -TaskName $env:USER_NAME
+            # A task that does not start within TASK_START_SECONDS, as when its
+            # logon is refused, fails here and not at the timeout.
+            $startBy = (Get-Date).AddSeconds([int]$env:TASK_START_SECONDS)
+            while ((Get-ScheduledTaskInfo -TaskName $env:USER_NAME).LastRunTime -eq $lastRun -and (Get-Date) -lt $startBy) {
+              Start-Sleep -Seconds ([int]$env:TASK_POLL_SECONDS)
+            }
+            $started = (Get-ScheduledTaskInfo -TaskName $env:USER_NAME).LastRunTime -ne $lastRun
+            $deadline = (Get-Date).AddSeconds([int]$env:TASK_TIMEOUT_SECONDS)
+            while ($started -and -not (Test-Path -LiteralPath $exit) -and (Get-Date) -lt $deadline) {
+              $result = (Get-ScheduledTaskInfo -TaskName $env:USER_NAME).LastTaskResult
+              if ((Get-ScheduledTask -TaskName $env:USER_NAME).State -ne 'Running' -and @([int]$env:TASK_NOT_RUN, [int]$env:TASK_RUNNING) -notcontains $result) { break }
+              Start-Sleep -Seconds ([int]$env:TASK_POLL_SECONDS)
+            }
+            $log = Join-Path $env:WORK 'out\client.log'
+            if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log }
+            if (-not (Test-Path -LiteralPath $exit)) {
+              $info = Get-ScheduledTaskInfo -TaskName $env:USER_NAME
+              if (-not $started) { throw "the task did not start within $env:TASK_START_SECONDS seconds (last result $($info.LastTaskResult))" }
+              throw "the task did not finish (last result $($info.LastTaskResult))"
+            }
+            if ((Get-Content -LiteralPath $exit).Trim() -ne '0') { throw "the standard user failed a check in phase $Phase, above" }
+          }
+          '@
+
+      # The machine Path and what Program Files and the services hold, as they are
+      # before anything is installed, which a refusal has to leave as it finds it.
+      - name: Note the machine before the install
+        shell: pwsh
+        run: |
+          . $env:HELPERS
+          Assert-NothingInstalled (Get-RawMachinePath).Value
+          if (Test-Path -LiteralPath 'C:\nix') { throw 'C:\nix is already there' }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "MACHINE_PATH=$((Get-RawMachinePath).Value)"
+
+      # Refused before anything changes, so nothing is installed and C:\nix is
+      # still not there. An old release is refused before it is downloaded.
+      - name: The ways -Daemon is refused before it changes anything
+        run: |
+          . $env:HELPERS
+          Assert-Refused '-StoreOnly and -Daemon cannot be used together' @{ Daemon = $true; StoreOnly = $true }
+          Assert-Refused "does not serve a store to every user; -Daemon needs $env:FLOOR or newer" @{ Daemon = $true; Version = '0.1.0.0' }
+          Assert-Refused '-RemoveStore goes with -Uninstall' @{ Daemon = $true; RemoveStore = $true }
+          Assert-Refused '-Uninstall takes no -Version or -From' @{ Daemon = $true; Uninstall = $true; Version = $env:RELEASE }
+          Assert-NothingInstalled $env:MACHINE_PATH
+          if (Test-Path -LiteralPath 'C:\nix') { throw 'C:\nix was made before refusing' }
+
+      # Windows PowerShell of 32 bits is shown another registry and another
+      # system folder than the service uses.
+      - name: A 32-bit PowerShell is refused
+        run: |
+          . $env:HELPERS
+          $x86 = Join-Path $env:SystemRoot 'SysWOW64\WindowsPowerShell\v1.0\powershell.exe'
+          $refused = Invoke-Native $x86 @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $env:GITHUB_WORKSPACE 'install.ps1'), '-Daemon', '-From', $env:RELEASE_DIR)
+          if ($refused.ExitCode -eq 0) { throw 'a 32-bit PowerShell went ahead' }
+          Write-Host $refused.Error
+          if ($refused.Error -notlike '*-Daemon needs 64-bit PowerShell*') { throw "refused for another reason: $($refused.Error)" }
+          Assert-NothingInstalled $env:MACHINE_PATH
+
+      # An account that is not elevated, SYSTEM, which nova-nix does not hand the
+      # store from, and a build before 1809 are each refused with nothing
+      # changed, and an uninstall, which asks nothing of the build, goes ahead.
+      - name: Not elevated, SYSTEM and an old build of Windows are refused
+        run: |
+          . $env:FUNCTIONS
+          . $env:HELPERS
+          $cases = @(
+            @{ Expected = '-Daemon needs an elevated PowerShell'; Override = { function Test-Elevated { return $false } } },
+            @{ Expected = '-Daemon cannot run as SYSTEM'; Override = { function Test-SystemAccount { return $true } } },
+            @{ Expected = '-Daemon needs Windows 10 version 1809'; Override = { function Get-WindowsBuild { return 17762 } } }
+          )
+          foreach ($case in $cases) {
+            . $case.Override
+            $refusal = $null
+            try { Invoke-NovaNixInstaller -Daemon -From $env:RELEASE_DIR } catch { $refusal = $_.Exception.Message }
+            Write-Host "refused: $refusal"
+            if ($refusal -notlike "*$($case.Expected)*") { throw "expected '$($case.Expected)', got: $refusal" }
+            . $env:FUNCTIONS
+          }
+          Assert-NothingInstalled $env:MACHINE_PATH
+          function Get-WindowsBuild { return 17762 }
+          Invoke-NovaNixInstaller -Daemon -Uninstall
+          Assert-NothingInstalled $env:MACHINE_PATH
+
+      - name: Install ${{ env.FLOOR }} for every user
+        run: |
+          & ([scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))) -Daemon -Version $env:FLOOR
+
+      - name: The service, the accounts, the store and the program are as nova-nix makes them
+        shell: pwsh
+        run: |
+          . $env:HELPERS
+          Assert-DaemonInstalled $env:FLOOR
+
+      # The runner's token is an administrator's, which trusted-users names by
+      # default. What it builds is made by a build slot and owned by the service.
+      # The sandbox refuses a build the lookup of its account's name, which whoami
+      # makes, so the build that names its slot runs without it, as the service
+      # lets a trusted user ask.
+      - name: The runner builds through the service
+        shell: pwsh
+        run: |
+          . $env:HELPERS
+          $path = Invoke-DaemonBuild 'runner-built' 'echo built for the runner>%out%'
+          if ((Get-Content -Raw -LiteralPath $path).Trim() -ne 'built for the runner') { throw "$path does not hold what was built" }
+          if ((Get-OwnerSid $path) -ne $ServiceSid) { throw "$path is owned by $(Get-OwnerSid $path), not the service" }
+          $slot = (Get-Content -Raw -LiteralPath (Invoke-DaemonBuild 'runner-slot' 'whoami>%out%' @('--no-sandbox'))).Trim()
+          if ($slot -notmatch ('^' + [regex]::Escape($env:COMPUTERNAME) + '\\nixbld[0-9]+$')) { throw "the build ran as $slot, not as an account of nixbld" }
+          Write-Host "ok    a build by the runner ran as the build slot $slot"
+          $added = [System.IO.Path]::Combine($env:WORK, 'add.nix')
+          [System.IO.File]::WriteAllText($added, 'builtins.toFile "added-by-the-runner" "added by the runner"')
+          $result = Invoke-Native $Exe @('eval', '--read-write-mode', '--store', 'daemon', $added)
+          if ($result.ExitCode -ne 0) { throw "eval through the service exited $($result.ExitCode): $($result.Error)" }
+          $addedPath = Get-StorePath $result.Output 'added-by-the-runner'
+          Set-Content -LiteralPath (Join-Path $env:WORK 'added-by-the-runner.txt') -Value $addedPath
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "RUNNER_BUILT=$path"
+          Write-Host "ok    $path is built, and owned by the service"
+
+      # A user who is no administrator reads the store, cannot write it, has the
+      # service add to it, and builds through it in the sandbox.
+      - name: Make a standard user
+        shell: pwsh
+        run: |
+          [System.IO.File]::WriteAllText((Join-Path $env:WORK 'build.nix'), 'derivation { name = "user-built"; system = builtins.currentSystem; builder = "cmd.exe"; args = [ "/c" "echo built for the user>%out%" ]; }')
+          [System.IO.File]::WriteAllText((Join-Path $env:WORK 'add-by-user.nix'), 'builtins.toFile "added-by-the-user" "added through the service"')
+          Set-Content -LiteralPath (Join-Path $env:WORK 'client.ps1') -Value @'
+          $ErrorActionPreference = 'Stop'
+          $work = Split-Path -Parent $PSCommandPath
+          $out = Join-Path $work 'out'
+          $log = Join-Path $out 'client.log'
+          $exe = Join-Path $env:ProgramW6432 'nova-nix\bin\nova-nix.exe'
+          $store = 'C:\nix\store'
+          $phase = (Get-Content -LiteralPath (Join-Path $work 'phase.txt')).Trim()
+          function Say([string]$Line) { Add-Content -LiteralPath $log -Value $Line }
+          function Invoke-Native([string]$File, [string[]]$Arguments) {
+            $stdout = Join-Path $out 'native.out'
+            $stderr = Join-Path $out 'native.err'
+            $process = Start-Process -FilePath $File -ArgumentList $Arguments -NoNewWindow -Wait -PassThru `
+              -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+            return [pscustomobject]@{
+              ExitCode = $process.ExitCode
+              Output = ((Get-Content -Raw -LiteralPath $stdout) + '').Trim()
+              Error = ((Get-Content -Raw -LiteralPath $stderr) + '').Trim()
+            }
+          }
+          function Get-StorePath([string]$Printed, [string]$Name) {
+            if ($Printed -match "(?<base>[0-9a-df-np-sv-z]{32}-$Name)") { return Join-Path $store $Matches['base'] }
+            throw "nova-nix printed $Printed, which names no $Name in the store"
+          }
+          function Assert-WriteRefused([string]$Directory) {
+            $wrote = $false
+            try {
+              Set-Content -LiteralPath (Join-Path $Directory 'direct-write.txt') -Value 'written directly'
+              $wrote = $true
+            } catch [System.UnauthorizedAccessException] {
+              Say "ok    a direct write into $Directory is refused: $($_.Exception.Message)"
+            }
+            if ($wrote) { throw "a write into $Directory succeeded" }
+          }
+          $code = 1
+          try {
+            $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+            if ([System.Security.Principal.WindowsPrincipal]::new($identity).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)) { throw "$($identity.Name) is an administrator" }
+            Say "ok    phase $phase runs as $($identity.Name), who is no administrator"
+            if ($phase -eq 'read') {
+              $seeded = (Get-Content -LiteralPath (Join-Path $work 'added-by-the-runner.txt')).Trim()
+              $seededPath = Join-Path $store ([System.IO.Path]::GetFileName($seeded))
+              if ((Get-Content -Raw -LiteralPath $seededPath).Trim() -ne 'added by the runner') { throw "$seededPath does not read as it was written" }
+              Say 'ok    reads what the runner added to the store'
+              Assert-WriteRefused $store
+              Assert-WriteRefused (Join-Path $store '.nova-nix')
+              $changes = [ordered]@{ install = @('daemon', 'install', '--store', $store); uninstall = @('daemon', 'uninstall') }
+              foreach ($verb in $changes.Keys) {
+                $refused = Invoke-Native $exe $changes[$verb]
+                if ($refused.ExitCode -eq 0 -or $refused.Error -notmatch 'elevated') { throw "daemon $verb as a standard user was not refused for want of elevation: $($refused.Error)" }
+                Say "ok    daemon $verb is refused without elevation"
+              }
+              $added = Invoke-Native $exe @('eval', '--read-write-mode', (Join-Path $work 'add-by-user.nix'))
+              if ($added.ExitCode -ne 0) { throw "eval through the service exited $($added.ExitCode): $($added.Error)" }
+              $addedPath = Get-StorePath $added.Output 'added-by-the-user'
+              if ((Get-Content -Raw -LiteralPath $addedPath).Trim() -ne 'added through the service') { throw "$addedPath does not hold what was added" }
+              Say 'ok    a file added through the service, with no --store, is in the store'
+            } else {
+              $built = Invoke-Native $exe @('build', '--no-out-link', (Join-Path $work 'build.nix'))
+              if ($built.ExitCode -ne 0) { throw "a build by a standard user exited $($built.ExitCode): $($built.Error)" }
+              $builtPath = Get-StorePath (($built.Output -split "`n")[-1]) 'user-built'
+              if ((Get-Content -Raw -LiteralPath $builtPath).Trim() -ne 'built for the user') { throw "$builtPath does not hold what was built" }
+              Say 'ok    a build through the service, with no --store, is in the store'
+            }
+            $code = 0
+          } catch {
+            Say "failed: $($_ | Out-String)"
+          }
+          Set-Content -LiteralPath (Join-Path $out "exit-$phase.txt") -Value $code
+          '@
+
+          # net user asks for confirmation of a password longer than 14
+          # characters, so this one is 14.
+          $password = 'Aa1-' + [guid]::NewGuid().ToString('N').Substring(0, 10)
+          Write-Output "::add-mask::$password"
+          net user $env:USER_NAME $password /add | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'could not create the user' }
+          $sid = ([System.Security.Principal.NTAccount]$env:USER_NAME).Translate([System.Security.Principal.SecurityIdentifier]).Value
+
+          # A task that keeps a password logs its user on as a batch job,
+          # a right Windows Server gives only to Administrators, Backup
+          # Operators and Performance Log Users unless told otherwise.
+          $policy = Join-Path $env:RUNNER_TEMP 'batch-logon.inf'
+          $database = Join-Path $env:RUNNER_TEMP 'batch-logon.sdb'
+          secedit /export /cfg $policy /areas USER_RIGHTS | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'could not read the user rights' }
+          $lines = @(Get-Content -LiteralPath $policy)
+          if ($lines -match '^SeBatchLogonRight\s*=') {
+            $lines = $lines -replace '^(SeBatchLogonRight\s*=.*)$', "`$1,*$sid"
+          } else {
+            $lines = $lines -replace '^\[Privilege Rights\]$', "[Privilege Rights]`r`nSeBatchLogonRight = *$sid"
+          }
+          Set-Content -LiteralPath $policy -Value $lines -Encoding Unicode
+          secedit /configure /db $database /cfg $policy /areas USER_RIGHTS | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'could not give the user the right to log on as a batch job' }
+
+          # Task Scheduler's own record of why a task did or did not run.
+          wevtutil set-log Microsoft-Windows-TaskScheduler/Operational /enabled:true
+          $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$env:WORK\client.ps1`""
+          [void](Register-ScheduledTask -TaskName $env:USER_NAME -Action $action -User $env:USER_NAME -Password $password -RunLevel Limited)
+
+      - name: A standard user reads the store and has the service add to it
+        shell: pwsh
+        run: |
+          . $env:HELPERS
+          Invoke-UserTask 'read'
+
+      - name: A standard user builds through the service
+        shell: pwsh
+        run: |
+          . $env:HELPERS
+          Invoke-UserTask 'build'
+
+      # A store that is the service's is not made or removed for one user.
+      - name: Installing for one user, and the store, are refused while the service has it
+        run: |
+          . $env:HELPERS
+          Assert-Refused 'installed for every user of this machine' @{ From = $env:RELEASE_DIR }
+          Assert-Refused 'installed for every user of this machine' @{ StoreOnly = $true }
+          Assert-Refused 'installed for every user of this machine' @{ Uninstall = $true; RemoveStore = $true }
+          if (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'Programs\nova-nix')) { throw 'a per-user install was made before refusing' }
+          # Removing the install for one user touches no store, so it goes ahead,
+          # and finds that there is none.
+          & ([scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))) -Uninstall
+          Assert-DaemonInstalled $env:FLOOR
+
+      # A folder cannot be replaced while a program runs from it. The refusal
+      # leaves the service running and no folder of the install's own behind.
+      - name: An install nova-nix runs from is refused, and the service runs again
+        run: |
+          . $env:HELPERS
+          $held = [System.IO.File]::Open($Exe, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+          try {
+            Assert-Refused 'could not be replaced' @{ Daemon = $true; From = $env:RELEASE_DIR }
+          } finally {
+            $held.Dispose()
+          }
+          if ((Get-Service -Name $ServiceName).Status -ne 'Running') { throw 'the service was left stopped' }
+          $left = @(Get-ChildItem -LiteralPath $env:ProgramW6432 -Force | Where-Object { $_.Name -like '.nova-nix-*' -or $_.Name -like 'nova-nix.previous-*' })
+          if ($left.Count -ne 0) { throw "left in Program Files: $($left.Name -join ', ')" }
+          Assert-DaemonInstalled $env:FLOOR
+
+      # Through the scriptblock form with a version, which is how an install that
+      # names the release it wants runs. The service restarts and the accounts
+      # and the store stay as they are.
+      - name: Upgrade to ${{ env.RELEASE }} in place
+        if: env.RELEASE != env.FLOOR
+        run: |
+          . $env:HELPERS
+          $service = Get-CimInstance -ClassName Win32_Service -Filter "Name='$ServiceName'"
+          $before = $service.ProcessId
+          $accounts = @(net localgroup nixbld) + @(net localgroup nixfod)
+          & ([scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))) -Daemon -Version $env:VERSION
+          $service = Get-CimInstance -ClassName Win32_Service -Filter "Name='$ServiceName'"
+          if ($service.ProcessId -eq $before) { throw 'the service was not started again' }
+          $after = @(net localgroup nixbld) + @(net localgroup nixfod)
+          if (Compare-Object $accounts $after) { throw 'the build accounts changed' }
+          Assert-DaemonInstalled $env:RELEASE
+          if (-not (Test-Path -LiteralPath $env:RUNNER_BUILT)) { throw "$env:RUNNER_BUILT was not kept" }
+
+      # Nothing is added twice, and what was there stays.
+      - name: Running it again leaves one of everything
+        run: |
+          . $env:HELPERS
+          $accounts = @(net localgroup nixbld) + @(net localgroup nixfod)
+          & ([scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))) -Daemon -From $env:RELEASE_DIR
+          $after = @(net localgroup nixbld) + @(net localgroup nixfod)
+          if (Compare-Object $accounts $after) { throw 'the build accounts changed' }
+          Assert-DaemonInstalled $env:RELEASE
+          if (-not (Test-Path -LiteralPath $env:RUNNER_BUILT)) { throw "$env:RUNNER_BUILT was not kept" }
+
+      # By the command installed apps runs, which is the uninstaller the install
+      # keeps, under a Restricted execution policy that only the bypass in the
+      # command gets past.
+      - name: Uninstall by the command in installed apps
+        shell: pwsh
+        run: |
+          . $env:HELPERS
+          $command = (@(Get-InstalledEntry))[0].UninstallString
+          $parsed = [regex]::Match($command, '\A"(?<program>[^"]+)"(?: (?<arguments>.*))?\z')
+          if (-not $parsed.Success) { throw "not a quoted program and its arguments: $command" }
+          $policy = $env:PSExecutionPolicyPreference
+          $modulePath = $env:PSModulePath
+          $env:PSExecutionPolicyPreference = 'Restricted'
+          $env:PSModulePath = $null
+          try {
+            $process = Start-Process -FilePath $parsed.Groups['program'].Value -ArgumentList $parsed.Groups['arguments'].Value -Wait -PassThru -NoNewWindow
+          } finally {
+            $env:PSExecutionPolicyPreference = $policy
+            $env:PSModulePath = $modulePath
+          }
+          if ($process.ExitCode -ne 0) { throw "the uninstall command exited with code $($process.ExitCode)" }
+          Assert-DaemonRemoved $env:MACHINE_PATH
+          # The store is kept, and is the account's that ran the uninstall again.
+          if (-not (Test-Path -LiteralPath $env:RUNNER_BUILT)) { throw "$env:RUNNER_BUILT was removed" }
+          if ((Get-RuleSid $StoreRoot) -contains $ServiceSid) { throw "$StoreRoot still names the service" }
+          if ((Get-RuleSid $env:RUNNER_BUILT) -contains $ServiceSid) { throw "$env:RUNNER_BUILT still names the service" }
+          if ((Get-OwnerSid $env:RUNNER_BUILT) -eq $ServiceSid) { throw "$env:RUNNER_BUILT is still the service's" }
+          if (-not (Test-Path -LiteralPath (Join-Path $env:ProgramData 'nix') -PathType Container)) { throw 'the uninstall removed the settings folder' }
+          Write-Host 'ok    the service, its accounts, the program and its entries are gone, and the store is the runner''s'
+
+      # A store the single-user install made is converted: what is in it stays
+      # valid, and the service serves it.
+      - name: A store made for one user is taken over, and its paths stay
+        run: |
+          . $env:HELPERS
+          & ([scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))) -From $env:RELEASE_DIR
+          $single = Join-Path $env:LOCALAPPDATA 'Programs\nova-nix\bin\nova-nix.exe'
+          $expression = Join-Path $env:WORK 'single.nix'
+          [System.IO.File]::WriteAllText($expression, 'derivation { name = "single-user"; system = builtins.currentSystem; builder = "cmd.exe"; args = [ "/c" "echo built for one user>%out%" ]; }')
+          $built = Invoke-Native $single @('build', '--no-out-link', $expression)
+          if ($built.ExitCode -ne 0) { throw "the single-user build exited $($built.ExitCode): $($built.Error)" }
+          $path = Get-StorePath (($built.Output -split "`n")[-1]) 'single-user'
+          # Installing for every user does not replace an install for one, so it
+          # is removed first, which keeps the store.
+          Assert-Refused 'installed for this user alone' @{ Daemon = $true; From = $env:RELEASE_DIR }
+          & ([scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))) -Uninstall
+          if (-not (Test-Path -LiteralPath $path)) { throw "$path was removed with the install" }
+          & ([scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))) -Daemon -From $env:RELEASE_DIR
+          Assert-DaemonInstalled $env:RELEASE
+          if (-not (Test-Path -LiteralPath $path)) { throw "$path was lost" }
+          $again = Invoke-Native $Exe @('build', '--store', 'daemon', '--no-out-link', $expression)
+          if ($again.ExitCode -ne 0) { throw "the build through the service exited $($again.ExitCode): $($again.Error)" }
+          if ((Get-StorePath (($again.Output -split "`n")[-1]) 'single-user') -ne $path) { throw 'the service built it again, to another path' }
+          Write-Host "ok    $path is valid, in the service's store"
+
+      - name: Uninstall with the store
+        run: |
+          . $env:HELPERS
+          & ([scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))) -Daemon -Uninstall -RemoveStore
+          Assert-DaemonRemoved $env:MACHINE_PATH
+          if (Test-Path -LiteralPath $StoreRoot) { throw "$StoreRoot is still there" }
+
+      # Each of these is refused with nothing of the install's own changed, and
+      # leaves the machine as it was found.
+      - name: A service of another store and a C:\nix of the drive's are refused
+        run: |
+          . $env:HELPERS
+          sc.exe create $ServiceName binPath= 'C:\Windows\System32\nova-nix-elsewhere.exe daemon --store D:\elsewhere' start= disabled | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "sc create exited $LASTEXITCODE" }
+          try {
+            Assert-Refused 'is registered as' @{ Daemon = $true; From = $env:RELEASE_DIR }
+            if (Test-Path -LiteralPath $Root) { throw "$Root was made" }
+          } finally {
+            sc.exe delete $ServiceName | Out-Null
+          }
+          # A C:\nix with the permissions the drive's root passes down lets other
+          # accounts change it.
+          [void](New-Item -ItemType Directory -Path $StoreRoot)
+          try {
+            Assert-Refused 'cannot be trusted' @{ Daemon = $true; From = $env:RELEASE_DIR }
+            if (Test-Path -LiteralPath $Root) { throw "$Root was made" }
+          } finally {
+            Remove-Item -LiteralPath $StoreRoot -Recurse -Force
+          }
+
+      # nova-nix runs its checks on the unpacked program, changing nothing, so a
+      # group it did not make is refused before the install is replaced.
+      - name: A group nova-nix did not make is refused before anything changes
+        run: |
+          . $env:HELPERS
+          net localgroup nixbld /add | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "net localgroup exited $LASTEXITCODE" }
+          try {
+            Assert-Refused 'nixbld' @{ Daemon = $true; From = $env:RELEASE_DIR }
+            Assert-NothingInstalled $env:MACHINE_PATH
+            if (Test-Path -LiteralPath $StoreRoot) { throw "$StoreRoot was made before refusing" }
+          } finally {
+            net localgroup nixbld /delete 2>&1 | Out-Null
+          }
+
+      # An install whose checks pass and whose real command then fails leaves the
+      # program in place and the service not set up, which the uninstall removes.
+      # The checks are skipped by replacing the function that runs nova-nix, so
+      # that the group nova-nix did not make is refused by the real command.
+      - name: A partial install is removed by the uninstall
+        run: |
+          . $env:FUNCTIONS
+          . $env:HELPERS
+          $run = ${function:Invoke-NovaNixCommand}
+          function Invoke-NovaNixCommand([string]$Executable, [string[]]$Arguments) {
+            if ($Arguments -contains '--dry-run') { return }
+            & $run -Executable $Executable -Arguments $Arguments
+          }
+          net localgroup nixbld /add | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "net localgroup exited $LASTEXITCODE" }
+          try {
+            $refusal = $null
+            try { Invoke-NovaNixInstaller -Daemon -From $env:RELEASE_DIR } catch { $refusal = $_.Exception.Message }
+            Write-Host "refused: $refusal"
+            if ($refusal -notlike '*is not set up: run this again to finish it*') { throw "expected a partial install, got: $refusal" }
+            if (-not (Test-Path -LiteralPath $Exe)) { throw 'the program was not left to finish or remove' }
+            Invoke-NovaNixInstaller -Daemon -Uninstall
+            if (Test-Path -LiteralPath $Root) { throw "$Root is still there" }
+            if ((Get-RawMachinePath).Value -cne $env:MACHINE_PATH) { throw 'the machine Path was not put back' }
+            if (@(Get-InstalledEntry).Count -ne 0) { throw 'installed apps lists nova-nix' }
+            if (@(Get-CimInstance -ClassName Win32_Group -Filter "LocalAccount=TRUE AND Name='nixbld'").Count -ne 1) { throw 'the uninstall removed a group nova-nix did not make' }
+          } finally {
+            net localgroup nixbld /delete 2>&1 | Out-Null
+          }
+
+      - name: What nova-nix and Windows say, after a failure
+        if: failure()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          sc.exe query nova-nix
+          sc.exe qc nova-nix
+          Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'nova-nix' } -MaxEvents 20 -ErrorAction SilentlyContinue | Format-List TimeCreated, Id, LevelDisplayName, Message
+          icacls C:\nix
+          icacls "$env:ProgramW6432\nova-nix"
+          Get-ChildItem -LiteralPath $env:ProgramW6432 -Force | Where-Object { $_.Name -like '*nova-nix*' } | Format-Table Name, LastWriteTime
+          net localgroup nixbld
+          net localgroup nixfod
+          Get-ChildItem -LiteralPath (Join-Path $env:WORK 'out') -ErrorAction SilentlyContinue | ForEach-Object { "::group::$($_.Name)"; Get-Content -LiteralPath $_.FullName; '::endgroup::' }
+          $global:LASTEXITCODE = 0
