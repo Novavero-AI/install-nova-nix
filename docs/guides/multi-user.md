@@ -82,6 +82,21 @@ $ nova-nix eval --expr '1 + 2'
 
 The installer writes no `/etc/nix/nix.conf`.
 
+## What it protects
+
+The installer protects other accounts, the finished install and an interrupted
+run. Once it has run, everything in `/nix` outside the store, which the daemon
+reads and runs as root, belongs to root and cannot be written by group or other.
+The store belongs to root in the group `nixbld`, whose members, the build users,
+can add to it and remove only what they added, and what is in it belongs to root
+or to a build user. A run that stopped is finished by running the installer
+again.
+
+It does not defend against processes running as the user who runs it, while it
+runs. Such a process already controls that user's shell, `PATH` and startup
+files, and so what that user's `sudo` runs, so run the installer only where you
+trust what runs as your account.
+
 ## Coming from an install for one user
 
 An install in `~/.nova-nix` is removed first, keeping the store, and the
@@ -93,11 +108,23 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero
 ```
 
 The second command gives the store, and everything in it that is yours, to root,
-so what you built stays, and clears the ACL entries on what it gives. It takes
-`/nix`, what the daemon keeps in it and everything else in `/nix` outside the
-store for root first, with no write bit for group or other and no set-id bit, and
-checks them again once they are root's. Changing only what you own, it does not
-change a file of the system's that a hard link in the store names.
+so what you built stays. It takes `/nix`, what the daemon keeps in it and
+everything else in `/nix` outside the store for root first: what you own becomes
+root's, and then what root owns loses its write bit for group and other and its
+set-id bits, except a file with more than one name, which may be a file of the
+system's and keeps its mode. The ACL entries of everything it passes are cleared,
+that file's included, since an ACL belongs to the file and not to a name.
+
+Every run then checks `/nix` outside the store, once it is root's: all of it
+belongs to root, none of it but a link or a socket can be written by group or
+other, no file sets a user or group id, and nothing has an ACL entry. It refuses,
+and names the entry, when one does not hold. A run that gives the store to root,
+which is the first run or one that finishes a run that stopped, also checks the
+store once it is root's: every entry belongs to root or a build user, none
+outside a build's own directories can be written by everyone or sets a user or
+group id, and none has an ACL entry. Whatever is in the daemon's socket
+directory or its pool of build users that root does not own is removed, whoever
+owns it, as a socket a daemon of yours left is.
 
 These are refused, and the message names the entry: a store that another account
 owns, or that upstream Nix manages; a link, a socket or a pipe of yours, or

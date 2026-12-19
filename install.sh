@@ -2113,8 +2113,10 @@ EOF
 # ---------------------------------------------------------------------------
 #
 # The store is the daemon's when /nix is root's, /nix/store is root's in the
-# build users' group, and everything in it is root's or a build user's and
-# can be written by no one else. A store that is this user's, as a single-user
+# build users' group, and everything in it is root's or a build user's, and,
+# outside a build's own directories, none of it can be written by everyone. The
+# build users can add to the store and remove from it only what they added. A
+# store that is this user's, as a single-user
 # install leaves it, is given to root, and so is one that a run of this
 # installer stopped partway through giving, which its record says. One that is
 # root's and empty, or none, is made. A root's /nix that holds more is taken over
@@ -2126,13 +2128,16 @@ EOF
 # could stand in for the daemon.
 #
 # The same holds for everything else in /nix outside the store, the state the
-# daemon reads and runs as root: it is root's afterwards, and a link, a socket or
-# a pipe of this user's, another account's entry or a mount in /nix is refused.
-# In a store that is not root's yet, a file that sets a user or group id and is not
-# this user's is refused, and so, in the first look at it, is a root's file that
-# has another name, a hard link, which the take would otherwise serve to every
-# account. The take changes only what this user owns, so it does not reach a
-# file of the system's through a hard link made while it runs.
+# daemon reads and runs as root: it is root's and closed afterwards, and a link,
+# a socket or a pipe of this user's, another account's entry or a mount that
+# another account made in /nix is refused. In a store that is not root's yet, a
+# file that sets a user or group id and is not this user's is refused, and so, in
+# the first look at it, is a root's file that has another name, a hard link,
+# which the take would otherwise serve to every account. The take gives to root
+# what this user owns, and then closes the modes of what root owns, but not those
+# of a file with more than one name, which may be a file of the system's. Its
+# ACL entries are cleared like any other file's, since an ACL belongs to the
+# file and not to a name.
 #
 # Until /nix and those directories are root's, this user can replace what is in
 # them with a link or a program of their own, so /nix and the directories are
@@ -2183,11 +2188,13 @@ first_store_offender() {
 # a file that root owns and has another name, as a hard link makes it. Only the
 # first look takes the second, since a store that was given to root and has gone
 # through a run that stopped holds hard links that builds made, which root owns.
-# The take changes nothing that root owns but ACL entries, so a link made after
-# the look does little harm; this refuses what is there to start with, since a
-# hard link to a file only root can read would be served to every account as
-# store content. The builds under the store's state directory are looked into.
-# Fails when part of it cannot be read.
+# The take changes the owner and the mode of no file that has more than one name
+# but the user's own, so a hard link to a file of the system's keeps both; it
+# does clear the ACL entries of every file it passes, that one's included, since
+# an ACL belongs to the file and not to a name. This refuses what is there when
+# it looks, since a hard link to a file only root can read would be served to
+# every account as store content. The builds under the store's state directory
+# are looked into. Fails when part of it cannot be read.
 first_hazard() {
   if [ "$3" = yes ]; then
     find_nix "$1" \( \( \( -perm -4000 -o -perm -2000 \) ! -user "$2" \) \
@@ -2774,8 +2781,17 @@ freeze_state() {
 # put a link or a program where root is about to look or to run. Each is looked
 # at, and taken, only once the one it is in is root's, so a link this user left in
 # the place of one is found, not followed. $1 is the state the record is to hold
-# when it holds none. A /nix that is root's already is taken as it is found: no
-# one else can have changed it since check_daemon_store looked.
+# when it holds none. A /nix that is root's already is taken as it is found.
+#
+# What the installer protects: other accounts, which cannot change what root
+# reads or runs once this has run; the integrity of the finished install, in
+# which /nix outside the store is root's alone and the store is root's, in the
+# group of the build users, with entries that are root's or a build user's; and
+# recovery from a run that was interrupted. It does not defend against processes
+# running as the user who runs it while it runs: such a process already controls
+# that user's shell, PATH and startup files, and so what that user's sudo runs. A
+# check that exists only to beat such a race is kept where it is cheap, and is
+# not a promise.
 freeze_nix() {
   if [ -L "${nix_root}" ]; then
     die "${nix_root} is a symbolic link; leaving it in place"
