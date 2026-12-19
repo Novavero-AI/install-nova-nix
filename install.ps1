@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
-Installs nova-nix for the current user on Windows, upgrades it, removes it, or
-sets up its store alone.
+Installs nova-nix for the current user on Windows, or for every user of the
+machine, upgrades it, removes it, or sets up its store alone.
 
 .DESCRIPTION
 Downloads a nova-nix release archive and the release's SHA256SUMS, refuses an
@@ -12,6 +12,15 @@ Path, with the bin directory of nova-nix's default profile,
 directory as uninstall.ps1, which removes the install when it is run, and lists
 nova-nix in Windows' installed apps, whose Uninstall runs it. Run this script
 again to upgrade: the install is replaced by the release it names.
+
+With -Daemon, from an elevated PowerShell, it installs nova-nix for every user of
+the machine instead. The archive goes into C:\Program Files\nova-nix, which only
+administrators can change, and its bin directory into the machine Path, with the
+bin directory of nova-nix's default profile ahead of it. Then nova-nix daemon
+install makes the build accounts, hands the store in C:\nix to nova-nix's Windows
+service and registers the service, which this script starts. nova-nix is listed
+in Windows' installed apps for every user, whose Uninstall asks for administrator
+rights.
 
 Runs in Windows PowerShell 5.1 and PowerShell 7.
 
@@ -33,18 +42,27 @@ this script added. The store is kept.
 With -Uninstall, also removes the store in C:\nix\store, and the profiles and
 caches nova-nix keeps for this user.
 
+.PARAMETER Daemon
+Installs nova-nix for every user of the machine, from an elevated PowerShell,
+and starts its Windows service, which owns the store in C:\nix and builds for
+the other users. With -Uninstall, removes that install. Not with -StoreOnly.
+
 .EXAMPLE
 powershell -c "irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1 | iex"
 
 .EXAMPLE
 powershell -c "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1))) -Version 0.10.0.0"
+
+.EXAMPLE
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1))) -Daemon
 #>
 param(
     [string]$Version = '',
     [string]$From = '',
     [switch]$StoreOnly,
     [switch]$Uninstall,
-    [switch]$RemoveStore
+    [switch]$RemoveStore,
+    [switch]$Daemon
 )
 
 # Nothing happens until the last line, so a download cut short does nothing.
@@ -56,10 +74,13 @@ $NovaNixStem = 'nova-nix-windows-x64'
 $NovaNixArchive = "$NovaNixStem.zip"
 # Normalised once, so a LOCALAPPDATA ending in a separator or written with
 # forward slashes names the same folder in every open, listing and delete.
-$NovaNixRoot = $null
+$NovaNixUserRoot = $null
 if ($env:LOCALAPPDATA) {
-    $NovaNixRoot = [System.IO.Path]::GetFullPath("$env:LOCALAPPDATA\Programs\nova-nix")
+    $NovaNixUserRoot = [System.IO.Path]::GetFullPath("$env:LOCALAPPDATA\Programs\nova-nix")
 }
+# The folder of the install a run works on: this user's, unless it is for every
+# user.
+$NovaNixRoot = $NovaNixUserRoot
 # The profile nova-nix keeps for this user links the programs of the packages
 # added to it from this folder. It goes in the user Path as this reference,
 # unexpanded, so it follows the user's profile folder, and ahead of everything
@@ -131,7 +152,47 @@ $NovaNixUninstallShell = 'WindowsPowerShell\v1.0\powershell.exe'
 $NovaNixInstallerMarker = 'function Invoke-InstallerAction'
 # The parameters this script declares, which identify it among the script blocks
 # around it.
-$NovaNixInstallerParameters = @('Version', 'From', 'StoreOnly', 'Uninstall', 'RemoveStore')
+$NovaNixInstallerParameters = @('Version', 'From', 'StoreOnly', 'Uninstall', 'RemoveStore', 'Daemon')
+
+# The install for every user (-Daemon). Its program is in the 64-bit Program Files
+# folder, which only administrators can change, whichever kind of process asks,
+# and that folder is how the uninstaller the install keeps knows that it removes
+# an install for every user.
+$NovaNixDaemonRoot = $null
+if ($env:ProgramW6432) {
+    $NovaNixDaemonRoot = [System.IO.Path]::GetFullPath("$env:ProgramW6432\nova-nix")
+}
+$NovaNixDaemonDisplayName = 'nova-nix (all users)'
+# The first nova-nix release whose service builds as build accounts, makes a
+# store that does not exist and serves a store to the users who cannot write it,
+# and the oldest build of Windows that runs the service, Windows 10 version 1809.
+$NovaNixDaemonMinVersion = '0.17.0.0'
+$NovaNixDaemonMinBuild = 17763
+# The Windows service nova-nix daemon install registers, by its name and the key
+# it is registered under, and the longest waits, in seconds, for it to start and
+# to stop. A service stops once its builds end, which nova-nix allows 95 seconds
+# for.
+$NovaNixServiceName = 'nova-nix'
+$NovaNixServiceKey = "SYSTEM\CurrentControlSet\Services\$NovaNixServiceName"
+$NovaNixServiceStartSeconds = 60
+$NovaNixServiceStopSeconds = 100
+$NovaNixServicePollMilliseconds = 500
+# The local group of the accounts nova-nix runs fixed-output builds as, which a
+# store's directory lets create entries there as it does the group of the others.
+$NovaNixFixedOutputGroup = 'nixfod'
+# The capability novaNixStore, which the container of every sandboxed build
+# holds, by the SID Windows derives from that name. Windows lets a build in a
+# container create an entry only where its account and its container are both
+# granted that, so the directory of a store the service keeps grants the
+# capability what it grants the groups.
+$NovaNixStoreCapability = 'S-1-15-3-1024-3078285395-60709427-1723996929-106848047-3045348684-3465852029-1662368167-1827777910'
+# The security of the program an install for every user unpacks: owned by
+# Administrators, in a protected list that gives SYSTEM and Administrators full
+# control, and Users read and execute, since every user runs nova-nix from here
+# and the service's token holds Users. The last entry limits the owner of what
+# is made below to reading, so owning a node is no way to change its list. The
+# entries are inherited by what is made below.
+$NovaNixProgramSddl = 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;OICIIO;0x1200a9;;;OW)'
 
 # What a broadcast that the environment changed is made of: to every top-level
 # window (HWND_BROADCAST), the message WM_SETTINGCHANGE, sent so that a window
@@ -1020,8 +1081,8 @@ function Test-KeptUninstaller([string]$Path) {
 }
 
 # Whether the list of installed apps has an entry for the install in a folder.
-function Test-Registered([string]$Folder) {
-    $location = Get-RegisteredRoot
+function Test-Registered([string]$Folder, [switch]$Daemon) {
+    $location = Get-RegisteredRoot -Daemon:$Daemon
     return ($null -ne $location) -and (Test-SameDirectory $location $Folder)
 }
 
@@ -1034,12 +1095,12 @@ function Test-Registered([string]$Folder) {
 # someone's files would remove them. An install whose entry could not be written
 # is finished by the installer's -Uninstall, which only looks in the folder under
 # LOCALAPPDATA that installs go to, and not by its kept copy.
-function Test-Install([string]$Path, [switch]$Kept) {
+function Test-Install([string]$Path, [switch]$Kept, [switch]$Daemon) {
     $item = Get-Item -LiteralPath $Path -Force
     if (($item -isnot [System.IO.DirectoryInfo]) -or (Test-Link $item)) {
         return $false
     }
-    if ($Kept -and -not (Test-Registered $Path)) {
+    if ($Kept -and -not (Test-Registered $Path -Daemon:$Daemon)) {
         return $false
     }
     return (Test-Path -LiteralPath (Join-Path $Path 'bin\nova-nix.exe') -PathType Leaf) -or
@@ -1055,13 +1116,14 @@ function Test-Install([string]$Path, [switch]$Kept) {
 # unlisted, and the installer's -Uninstall removes it.
 function Remove-Install {
     [CmdletBinding(SupportsShouldProcess)]
-    param()
+    [System.Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Daemon', Justification = 'The block given to Remove-Tree uses it.')]
+    param([switch]$Daemon)
 
     if (-not $PSCmdlet.ShouldProcess($NovaNixRoot, 'Remove')) {
         return
     }
     $last = @((Join-Path $NovaNixRoot 'bin\nova-nix.exe'), (Join-Path $NovaNixRoot $NovaNixUninstallerName))
-    Remove-Tree -Path $NovaNixRoot -Last $last -OnEmptied { Unregister-NovaNix }
+    Remove-Tree -Path $NovaNixRoot -Last $last -OnEmptied { Unregister-NovaNix -Daemon:$Daemon }
 }
 
 # Whether a path is a folder with nothing in it, which has nothing to protect:
@@ -1074,8 +1136,8 @@ function Test-EmptyFolder([string]$Path) {
 
 # Refuses to go on when the install directory holds something else, before
 # anything is downloaded or changed.
-function Assert-InstallRoot([string]$Refusal, [switch]$Kept) {
-    if ((Test-Path -LiteralPath $NovaNixRoot) -and -not (Test-Install $NovaNixRoot -Kept:$Kept) -and -not (Test-EmptyFolder $NovaNixRoot)) {
+function Assert-InstallRoot([string]$Refusal, [switch]$Kept, [switch]$Daemon) {
+    if ((Test-Path -LiteralPath $NovaNixRoot) -and -not (Test-Install $NovaNixRoot -Kept:$Kept -Daemon:$Daemon) -and -not (Test-EmptyFolder $NovaNixRoot)) {
         throw "$NovaNixRoot $Refusal"
     }
 }
@@ -1357,21 +1419,38 @@ function Get-StoreGrant {
     [pscustomobject]@{ Sid = $sids.Users; Rights = $read }
 }
 
-# The accounts that may own, or be granted changes to, anything in the store.
-function Get-TrustedSid {
+# The accounts that may own, or be granted changes to, anything in the store: this
+# user, SYSTEM and Administrators, and with -Service the service nova-nix
+# installs for every user, which owns a store it keeps.
+function Get-TrustedSid([switch]$Service) {
     $sids = Get-StoreIdentity
-    return @($sids.User.Value, $sids.System.Value, $sids.Administrators.Value)
+    $trusted = @($sids.User.Value, $sids.System.Value, $sids.Administrators.Value)
+    if ($Service) {
+        $trusted += (Get-ServiceSid $NovaNixServiceName).Value
+    }
+    return $trusted
 }
 
-# The SID of nova-nix's build accounts' local group, as nova-nix finds it,
-# or $null on a machine with no such group.
-function Get-BuildersSid {
+# The SIDs nova-nix lets create entries in a store's directory: those of its
+# build accounts' local groups that this machine has, nixbld, and with -Service
+# nixfod too, and where there is a group, the capability of the builds'
+# containers. Only a store that the service keeps grants the last two.
+function Get-BuilderSid([switch]$Service) {
     Import-EntryNative
-    $bytes = [NovaNix.Entry]::LocalGroupSid($NovaNixBuildersGroup)
-    if ($null -eq $bytes) {
-        return $null
+    $groups = @($NovaNixBuildersGroup)
+    if ($Service) {
+        $groups += $NovaNixFixedOutputGroup
     }
-    return [System.Security.Principal.SecurityIdentifier]::new($bytes, 0).Value
+    $sids = @(foreach ($group in $groups) {
+            $bytes = [NovaNix.Entry]::LocalGroupSid($group)
+            if ($null -ne $bytes) {
+                [System.Security.Principal.SecurityIdentifier]::new($bytes, 0).Value
+            }
+        })
+    if ($Service -and $sids.Count -gt 0) {
+        $sids += $NovaNixStoreCapability
+    }
+    return $sids
 }
 
 # The rights that let an account change an entry, generic ones included.
@@ -1442,8 +1521,9 @@ function Get-StoreAdvice([string]$Part) {
 # could be opened up again by them, and one that is a link leads elsewhere.
 # Both are refused rather than used. C:\nix may be a volume's mount point,
 # which leads to the root of that volume and nowhere else, never a junction,
-# which carries the same reparse tag and leads to a directory's path.
-function Assert-StoreDirectory([string]$Path, [string]$Shown = $Path, [string]$Advice = 'move it away, then run this again') {
+# which carries the same reparse tag and leads to a directory's path. With
+# -Service the service nova-nix installs for every user may own it too.
+function Assert-StoreDirectory([string]$Path, [string]$Shown = $Path, [string]$Advice = 'move it away, then run this again', [switch]$Service) {
     $root = $Path -eq $NovaNixStoreRoot
     $entry = Read-EntrySecurity $Path -Mount:$root
     $mount = $root -and ($null -ne $entry.Volume)
@@ -1451,23 +1531,23 @@ function Assert-StoreDirectory([string]$Path, [string]$Shown = $Path, [string]$A
         throw "$Shown is not a directory of its own; $Advice"
     }
     $owner = if ($null -ne $entry.Descriptor.Owner) { $entry.Descriptor.Owner.Value } else { 'no one' }
-    if ((Get-TrustedSid) -notcontains $owner) {
+    if ((Get-TrustedSid -Service:$Service) -notcontains $owner) {
         throw "$Shown belongs to $owner, not to you, SYSTEM or Administrators, so it could be changed by them; $Advice"
     }
 }
 
-# Assert-StoreDirectory of each part of C:\nix.
-function Assert-StoreRoot {
+# Assert-StoreDirectory of each part of C:\nix, with -Service as it is given.
+function Assert-StoreRoot([switch]$Service) {
     foreach ($root in @(Get-StoreRoot)) {
         switch ($root.Part) {
             'Directory' {
-                Assert-StoreDirectory $root.Path
+                Assert-StoreDirectory -Path $root.Path -Service:$Service
             }
             'Folder' {
-                Assert-StoreDirectory -Path $root.Path -Advice (Get-StoreAdvice 'Folder')
+                Assert-StoreDirectory -Path $root.Path -Advice (Get-StoreAdvice 'Folder') -Service:$Service
             }
             'Volume' {
-                Assert-StoreDirectory -Path $root.Path -Shown $root.Shown -Advice (Get-StoreAdvice 'Volume')
+                Assert-StoreDirectory -Path $root.Path -Shown $root.Shown -Advice (Get-StoreAdvice 'Volume') -Service:$Service
             }
         }
     }
@@ -1509,10 +1589,11 @@ function Test-VolumeSystemEntry([string]$Path) {
 # entries among them, which a FileSecurity built for a file would drop.
 #
 # One grant to another account is trusted, as nova-nix trusts it: on the
-# store directory alone, an entry for the build accounts' group, Builders,
-# where the machine has one, that applies to the directory itself and passes
-# to nothing in it, and grants creating entries there and nothing more.
-function Assert-StoreEntry([string]$Path, [psobject]$Entry, [string[]]$Trusted, [int]$Writes, [string]$Builders, [string]$Advice) {
+# store directory alone, an entry for each of Builders, the build accounts'
+# groups and the capability of their builds' containers, that applies to the
+# directory itself and passes to nothing in it, and grants creating entries
+# there and nothing more.
+function Assert-StoreEntry([string]$Path, [psobject]$Entry, [string[]]$Trusted, [int]$Writes, [string[]]$Builders, [string]$Advice) {
     $untrusted = "so the store in $NovaNixStoreRoot cannot be trusted; $Advice"
     $owner = if ($null -ne $Entry.Descriptor.Owner) { $Entry.Descriptor.Owner.Value } else { 'no one' }
     if ($Trusted -notcontains $owner) {
@@ -1531,7 +1612,7 @@ function Assert-StoreEntry([string]$Path, [psobject]$Entry, [string[]]$Trusted, 
         } else {
             $allows = $ace.AceType -eq [System.Security.AccessControl.AceType]::AccessAllowedCompound
         }
-        $creates = $Builders -and $Path -eq $NovaNixStore -and $ace.SecurityIdentifier.Value -eq $Builders -and
+        $creates = $Path -eq $NovaNixStore -and $Builders -contains $ace.SecurityIdentifier.Value -and
             ($ace.AccessMask -band -bnot $NovaNixBuildersCreate) -eq 0 -and ([int]$ace.AceFlags -band $NovaNixPassingDown) -eq 0
         if ($allows -and ($ace.AccessMask -band $Writes) -and $Trusted -notcontains $ace.SecurityIdentifier.Value -and -not $creates) {
             throw "$Path lets $($ace.SecurityIdentifier.Value) change it, $untrusted"
@@ -1539,19 +1620,26 @@ function Assert-StoreEntry([string]$Path, [psobject]$Entry, [string[]]$Trusted, 
     }
 }
 
-# C:\nix and everything below it, links read as themselves and not followed.
-# The listing of C:\nix goes through a volume mounted there to its root, in
-# which System Volume Information, Windows' own, is passed over.
-function Assert-StoreTree {
-    $trusted = Get-TrustedSid
+# C:\nix and everything below it, links read as themselves and not followed;
+# with -Shallow, each part of C:\nix and the store's directory below it and
+# nothing deeper. The listing of C:\nix goes through a volume mounted there to
+# its root, in which System Volume Information, Windows' own, is passed over.
+function Assert-StoreTree([switch]$Service, [switch]$Shallow) {
+    $trusted = Get-TrustedSid -Service:$Service
     $writes = Get-WriteRight
-    $builders = Get-BuildersSid
+    $builders = @(Get-BuilderSid -Service:$Service)
     $roots = @(Get-StoreRoot)
     $mounted = $roots.Count -gt 1
     foreach ($root in $roots) {
         Assert-StoreEntry -Path $root.Shown -Entry (Read-EntrySecurity $root.Path) -Trusted $trusted -Writes $writes -Builders $builders -Advice (Get-StoreAdvice $root.Part)
     }
     $inside = Get-StoreAdvice $(if ($mounted) { 'Volume' } else { 'Directory' })
+    if ($Shallow) {
+        if ([NovaNix.Entry]::Exists($NovaNixStore)) {
+            Assert-StoreEntry -Path $NovaNixStore -Entry (Read-EntrySecurity $NovaNixStore) -Trusted $trusted -Writes $writes -Builders $builders -Advice $inside
+        }
+        return
+    }
     $pending = [System.Collections.Generic.Stack[string]]::new()
     $pending.Push($NovaNixStoreRoot)
     while ($pending.Count -gt 0) {
@@ -1569,14 +1657,16 @@ function Assert-StoreTree {
     }
 }
 
-# Establishes that C:\nix and the store are this user's, changing nothing.
-function Assert-StoreOwned {
+# Establishes that C:\nix and the store are this user's, or with -Service that
+# they are as well the service's, changing nothing, and with -Shallow by
+# C:\nix and the store's directory alone.
+function Assert-StoreOwned([switch]$Service, [switch]$Shallow) {
     Import-EntryNative
-    Assert-StoreRoot
+    Assert-StoreRoot -Service:$Service
     if ([NovaNix.Entry]::Exists($NovaNixStore)) {
-        Assert-StoreDirectory $NovaNixStore
+        Assert-StoreDirectory $NovaNixStore -Service:$Service
     }
-    Assert-StoreTree
+    Assert-StoreTree -Service:$Service -Shallow:$Shallow
     Assert-StoreVolumeAlone
 }
 
@@ -1724,10 +1814,10 @@ function Install-Store {
 # -RemoveStore removes is C:\nix\store and then C:\nix once nothing else is in
 # it, so both must be shown to be this user's first: a link would be removed
 # while what it leads to is kept, and another account's store is theirs.
-function Assert-ExistingStoreOwned {
+function Assert-ExistingStoreOwned([switch]$Service, [switch]$Shallow) {
     Import-EntryNative
     if ([NovaNix.Entry]::Exists($NovaNixStoreRoot)) {
-        Assert-StoreOwned
+        Assert-StoreOwned -Service:$Service -Shallow:$Shallow
     }
 }
 
@@ -2063,14 +2153,17 @@ function Uninstall-NovaNixState {
 #
 # Settings' Installed apps and Control Panel's Programs and Features list a
 # program that has a key under Uninstall in the registry, and run the key's
-# UninstallString to remove it. The key is in the user's hive, so a standard
-# user can write it, and it lists nova-nix for this user alone, as the install is.
+# UninstallString to remove it. An install for one user has its key in the user's
+# hive, which a standard user can write, and lists nova-nix for that user alone.
+# An install for every user has it in the machine's, which lists it for every
+# user and only an administrator can write.
 #
 # The command runs the uninstaller the install keeps in its own folder: this
 # script as it was when it installed, so removing needs no download, and removes
 # what that install made, not what a later copy of this script would. Run under
 # that name, this script only uninstalls, and the install it removes is the one
-# that holds it.
+# that holds it. For an install for every user, the folder it is in is also what
+# tells that it is one.
 
 # Whether a node of a syntax tree is the script block that declares this
 # script's own parameters.
@@ -2177,12 +2270,27 @@ function Get-InstallSize {
     return [int][Math]::Ceiling([double]$bytes / 1KB)
 }
 
+# The registry hive that lists the installed apps of a kind of install: the
+# user's for an install for one user, and the machine's, in its 64-bit view,
+# which a 32-bit process is redirected away from, for one for every user. The
+# caller closes it, which does nothing to the user's.
+function Open-UninstallHive([switch]$Daemon) {
+    if ($Daemon) {
+        return Open-MachineHive
+    }
+    return [Microsoft.Win32.Registry]::CurrentUser
+}
+
 # Writes the entry, over the one a previous install wrote. NoModify and NoRepair
 # take away the buttons for what this install cannot do. What is written is
 # worked out first, so that a failure to work it out leaves nothing half written.
-function Register-NovaNix([string]$Release) {
+function Register-NovaNix([string]$Release, [switch]$Daemon) {
+    $displayName = $NovaNixDisplayName
+    if ($Daemon) {
+        $displayName = $NovaNixDaemonDisplayName
+    }
     $strings = [ordered]@{
-        DisplayName = $NovaNixDisplayName
+        DisplayName = $displayName
         DisplayVersion = $Release
         Publisher = $NovaNixPublisher
         InstallLocation = $NovaNixRoot
@@ -2196,39 +2304,50 @@ function Register-NovaNix([string]$Release) {
         NoModify = 1
         NoRepair = 1
     }
-    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($NovaNixUninstallKey)
+    $hive = Open-UninstallHive -Daemon:$Daemon
     try {
-        foreach ($name in $strings.Keys) {
-            $key.SetValue($name, $strings[$name], [Microsoft.Win32.RegistryValueKind]::String)
-        }
-        foreach ($name in $numbers.Keys) {
-            $key.SetValue($name, $numbers[$name], [Microsoft.Win32.RegistryValueKind]::DWord)
+        $key = $hive.CreateSubKey($NovaNixUninstallKey)
+        try {
+            foreach ($name in $strings.Keys) {
+                $key.SetValue($name, $strings[$name], [Microsoft.Win32.RegistryValueKind]::String)
+            }
+            foreach ($name in $numbers.Keys) {
+                $key.SetValue($name, $numbers[$name], [Microsoft.Win32.RegistryValueKind]::DWord)
+            }
+        } finally {
+            $key.Close()
         }
     } finally {
-        $key.Close()
+        $hive.Close()
     }
     Write-Step 'Added nova-nix to the list of installed apps'
 }
 
 # The folder the entry in the list of installed apps names as the install's, and
-# nothing where there is no entry.
-function Get-RegisteredRoot {
-    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($NovaNixUninstallKey)
-    if ($null -eq $key) {
-        return
-    }
+# nothing where there is no entry. An install for every user is listed in the
+# machine's hive.
+function Get-RegisteredRoot([switch]$Daemon) {
+    $hive = Open-UninstallHive -Daemon:$Daemon
     try {
-        return [string]$key.GetValue('InstallLocation')
+        $key = $hive.OpenSubKey($NovaNixUninstallKey)
+        if ($null -eq $key) {
+            return
+        }
+        try {
+            return [string]$key.GetValue('InstallLocation')
+        } finally {
+            $key.Close()
+        }
     } finally {
-        $key.Close()
+        $hive.Close()
     }
 }
 
 # Removes the entry for the install in $NovaNixRoot, whether or not the folder
 # is still there, so one left behind by a folder deleted by hand goes too. An
 # entry for an install somewhere else is that install's, and stays.
-function Unregister-NovaNix {
-    $location = Get-RegisteredRoot
+function Unregister-NovaNix([switch]$Daemon) {
+    $location = Get-RegisteredRoot -Daemon:$Daemon
     if ($null -eq $location) {
         return
     }
@@ -2236,7 +2355,12 @@ function Unregister-NovaNix {
         Write-Step "Left the entry for the install in '$location' in the list of installed apps"
         return
     }
-    [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($NovaNixUninstallKey)
+    $hive = Open-UninstallHive -Daemon:$Daemon
+    try {
+        $hive.DeleteSubKeyTree($NovaNixUninstallKey)
+    } finally {
+        $hive.Close()
+    }
     Write-Step 'Removed nova-nix from the list of installed apps'
 }
 
@@ -2252,13 +2376,14 @@ function Unregister-NovaNix {
 # anything else is a fault in this script, and is reported as one. They arrive
 # wrapped in a method invocation error, whose own message names the call and not
 # the cause.
-function Register-InstalledApp([string]$Release, [bool]$HasUninstaller) {
+function Register-InstalledApp([string]$Release, [bool]$HasUninstaller, [switch]$Daemon) {
     if (-not $HasUninstaller) {
-        Write-Warning 'nova-nix is installed without uninstall.ps1 and an entry in the list of installed apps: this host runs a script one statement at a time, so the installer cannot read its own text to keep a copy. To remove nova-nix, run the installer with -Uninstall.'
+        $removal = if ($Daemon) { '-Daemon -Uninstall' } else { '-Uninstall' }
+        Write-Warning "nova-nix is installed without uninstall.ps1 and an entry in the list of installed apps: this host runs a script one statement at a time, so the installer cannot read its own text to keep a copy. To remove nova-nix, run the installer with $removal."
         return
     }
     try {
-        Register-NovaNix -Release $Release
+        Register-NovaNix -Release $Release -Daemon:$Daemon
     } catch [System.UnauthorizedAccessException], [System.Security.SecurityException], [System.IO.IOException] {
         $cause = if ($null -ne $_.Exception.InnerException) { $_.Exception.InnerException } else { $_.Exception }
         Write-Warning "nova-nix is installed, but could not be added to the list of installed apps: $($cause.Message)"
@@ -2394,14 +2519,699 @@ function Uninstall-NovaNix([switch]$RemoveStore, [switch]$Kept) {
 
     if (-not $RemoveStore) {
         if (Test-Path -LiteralPath $NovaNixStore) {
-            Write-Step "The store in $NovaNixStore is kept; -Uninstall -RemoveStore removes it"
+            $removal = if (Test-DaemonInstall) { '-Daemon -Uninstall -RemoveStore' } else { '-Uninstall -RemoveStore' }
+            Write-Step "The store in $NovaNixStore is kept; $removal removes it"
         }
         return
     }
     Uninstall-NovaNixStore
 }
 
-function Invoke-NovaNixInstaller([string]$Version, [string]$From, [switch]$StoreOnly, [switch]$Uninstall, [switch]$RemoveStore) {
+# ---------------------------------------------------------------------------
+# The install for every user
+# ---------------------------------------------------------------------------
+#
+# The service nova-nix daemon install registers runs the nova-nix it was
+# installed from, and refuses to start it from a folder that an account other
+# than SYSTEM, Administrators and TrustedInstaller owns or can change, or from
+# below one. So the program goes into Program Files, owned by Administrators,
+# before nova-nix sets the service up. From then on the store in C:\nix is the
+# service's, and this script changes nothing in it.
+
+# Whether this process runs as SYSTEM, which nova-nix refuses as the account it
+# hands the store to the service from.
+function Test-SystemAccount {
+    return [System.Security.Principal.WindowsIdentity]::GetCurrent().IsSystem
+}
+
+# Refuses a process that cannot set the service up or take it down. A 32-bit
+# process is shown another registry and another system folder than the service
+# and Windows use. The build of Windows matters to an install alone, since the
+# service that an older one cannot run has nothing to remove there.
+function Assert-DaemonHost([switch]$Removal) {
+    if (-not [Environment]::Is64BitProcess) {
+        throw '-Daemon needs 64-bit PowerShell: this process is 32-bit, which Windows shows another registry and system folder than the service uses'
+    }
+    if (-not (Test-Elevated)) {
+        throw '-Daemon needs an elevated PowerShell: start it with Run as administrator, then run this again'
+    }
+    if (Test-SystemAccount) {
+        throw '-Daemon cannot run as SYSTEM, which nova-nix refuses as the account that hands the store to its service: run it as an administrator'
+    }
+    $build = Get-WindowsBuild
+    if (-not $Removal -and $build -lt $NovaNixDaemonMinBuild) {
+        throw "-Daemon needs Windows 10 version 1809 (build $NovaNixDaemonMinBuild) or later, or Windows Server 2019 or later; this is build $build"
+    }
+}
+
+# Whether the folder is the one an install for every user is in, without regard
+# to case, as Windows does not.
+function Test-DaemonRoot([string]$Folder) {
+    return ($null -ne $NovaNixDaemonRoot) -and $Folder.Equals($NovaNixDaemonRoot, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+# Whether a release is the minimum or newer. The parts are compared as numbers
+# of any length, a missing part reading as 0, so that no release is too large to
+# compare.
+function Test-ReleaseAtLeast([string]$Release, [string]$Minimum) {
+    $have = @(($Release -replace '\Av', '') -split '\.')
+    $need = @($Minimum -split '\.')
+    $count = [Math]::Max($have.Count, $need.Count)
+    for ($index = 0; $index -lt $count; $index++) {
+        $left = if ($index -lt $have.Count) { $have[$index].TrimStart('0') } else { '' }
+        $right = if ($index -lt $need.Count) { $need[$index].TrimStart('0') } else { '' }
+        if ($left.Length -ne $right.Length) {
+            return $left.Length -gt $right.Length
+        }
+        $order = [string]::CompareOrdinal($left, $right)
+        if ($order -ne 0) {
+            return $order -gt 0
+        }
+    }
+    return $true
+}
+
+# Refuses a release that does not serve a store to every user.
+function Assert-DaemonRelease([string]$Release) {
+    if (-not (Test-Release $Release)) {
+        throw "nova-nix reports its version as '$Release', which cannot be compared with the $NovaNixDaemonMinVersion that -Daemon needs"
+    }
+    if (-not (Test-ReleaseAtLeast -Release $Release -Minimum $NovaNixDaemonMinVersion)) {
+        throw "nova-nix $Release does not serve a store to every user; -Daemon needs $NovaNixDaemonMinVersion or newer"
+    }
+}
+
+# The SID Windows gives a service from its name: S-1-5-80 and the five 32-bit
+# numbers, in little-endian order, that make up the SHA-1 of the name in upper
+# case, in UTF-16. It is worked out and not looked up, since the SID of a service
+# that is not registered, as after an install that stopped part way, is still the
+# one a store was handed to.
+function Get-ServiceSid([string]$Name) {
+    $algorithm = [System.Security.Cryptography.SHA1]::Create()
+    try {
+        $hash = $algorithm.ComputeHash([System.Text.Encoding]::Unicode.GetBytes($Name.ToUpperInvariant()))
+    } finally {
+        $algorithm.Dispose()
+    }
+    $parts = for ($index = 0; $index -lt 5; $index++) {
+        [BitConverter]::ToUInt32($hash, 4 * $index)
+    }
+    return [System.Security.Principal.SecurityIdentifier]::new("S-1-5-80-$($parts -join '-')")
+}
+
+# The command line the service is registered with, as the registry holds it with
+# no variable expanded, or $null where no such service is registered.
+function Get-ServiceCommand {
+    $machine = Open-MachineHive
+    try {
+        $key = $machine.OpenSubKey($NovaNixServiceKey)
+        if ($null -eq $key) {
+            return $null
+        }
+        try {
+            return $key.GetValue('ImagePath', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        } finally {
+            $key.Close()
+        }
+    } finally {
+        $machine.Close()
+    }
+}
+
+# The command line nova-nix registers the service with: its program, always
+# quoted, then daemon and the store, quoted where it holds a space.
+$NovaNixServiceCommandPattern = '\A"(?<program>[^"]+)" daemon --store (?:"(?<store>[^"]+)"|(?<store>\S+))\z'
+
+# Whether a program the service is registered with is this install's: nova-nix
+# registers the path it found with every link followed, so a Program Files that
+# is reached through a junction is told by the file the two paths lead to.
+function Test-ServiceProgram([string]$Registered) {
+    $ours = Join-Path $NovaNixRoot 'bin\nova-nix.exe'
+    if ($Registered.Equals($ours, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $true
+    }
+    Import-ProgramNative
+    return [NovaNix.ProgramTree]::SameFile($Registered, $ours)
+}
+
+# Refuses a service of the name that is not this install's, which another
+# nova-nix set up for another program or store, and is not this script's to
+# change.
+function Assert-ServiceRegistration {
+    $command = Get-ServiceCommand
+    if ($null -eq $command) {
+        return
+    }
+    $parsed = [regex]::Match($command, $NovaNixServiceCommandPattern)
+    if ($parsed.Success -and
+        (Test-SameDirectory $parsed.Groups['store'].Value $NovaNixStore) -and
+        (Test-ServiceProgram $parsed.Groups['program'].Value)) {
+        return
+    }
+    throw "the $NovaNixServiceName service is registered as '$command', which does not run $(Join-Path $NovaNixRoot 'bin\nova-nix.exe') for the store $NovaNixStore; remove that service with its own nova-nix daemon uninstall, then run this again"
+}
+
+# Whether the store has been handed to the service, which shows in the access
+# list of C:\nix naming it.
+function Test-StoreHandedOver {
+    Import-EntryNative
+    if (-not [NovaNix.Entry]::Exists($NovaNixStoreRoot)) {
+        return $false
+    }
+    $service = (Get-ServiceSid $NovaNixServiceName).Value
+    $dacl = (Read-EntrySecurity $NovaNixStoreRoot).Descriptor.DiscretionaryAcl
+    if ($null -eq $dacl) {
+        return $false
+    }
+    foreach ($ace in $dacl) {
+        if ($ace -is [System.Security.AccessControl.KnownAce] -and $ace.SecurityIdentifier.Value -eq $service) {
+            return $true
+        }
+    }
+    return $false
+}
+
+# Establishes, changing nothing, that a store in C:\nix is one nova-nix may hand
+# to the service: everything in it is owned by this account, SYSTEM,
+# Administrators or the service, and no other account may change any of it but
+# the build accounts' groups and their builds' containers, which may create
+# entries in the store's directory; and the root holds that directory alone,
+# which nova-nix refuses to hand over otherwise. A store handed over already is
+# shown by its two directories, since only the service, SYSTEM and
+# Administrators can have changed anything below them since; walking what the
+# service has been building in would find nodes of its build accounts. A volume
+# mounted at C:\nix holds Windows' own System Volume Information at its root,
+# which is passed over here as the walk passes over it; whether the service
+# takes a store on a mounted volume is nova-nix's own check, which its dry run
+# makes before anything changes.
+function Assert-DaemonStore {
+    Import-EntryNative
+    if (-not [NovaNix.Entry]::Exists($NovaNixStoreRoot)) {
+        return
+    }
+    Assert-StoreOwned -Service -Shallow:(Test-StoreHandedOver)
+    $mounted = $null -ne [NovaNix.Entry]::MountedVolume($NovaNixStoreRoot)
+    foreach ($path in [System.IO.Directory]::GetFileSystemEntries($NovaNixStoreRoot)) {
+        if ($mounted -and (Test-VolumeSystemEntry $path)) {
+            continue
+        }
+        if (-not $path.Equals($NovaNixStore, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "$NovaNixStoreRoot holds $path besides the store, and nova-nix hands over a root that holds the store alone; move it away, then run this again"
+        }
+    }
+}
+
+# Refuses a user who has nova-nix installed for themselves, whose install
+# -Daemon replaces and whose store it takes over: it is removed first, which
+# keeps the store, so that nothing is taken over by surprise.
+function Assert-NoUserInstall {
+    $folder = ($null -ne $NovaNixUserRoot) -and (Test-Path -LiteralPath $NovaNixUserRoot)
+    $entry = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($NovaNixUninstallKey)
+    $listed = $null -ne $entry
+    if ($listed) {
+        $entry.Close()
+    }
+    if ($folder -or $listed) {
+        throw 'nova-nix is installed for this user alone: remove that install with -Uninstall, which keeps the store, then run this again, and -Daemon takes the store over'
+    }
+}
+
+# Whether the machine has an install for every user, one that stopped partway
+# included: its service, its folder, its entry in the list of installed apps, or
+# a store handed to the service. The store is looked at last, since C:\nix may
+# be unreadable to an account that is no administrator where the others show
+# the install.
+function Test-DaemonInstall {
+    if ($null -ne (Get-ServiceCommand)) {
+        return $true
+    }
+    if (($null -ne $NovaNixDaemonRoot) -and (Test-Path -LiteralPath $NovaNixDaemonRoot)) {
+        return $true
+    }
+    $hive = Open-UninstallHive -Daemon
+    try {
+        $entry = $hive.OpenSubKey($NovaNixUninstallKey)
+        if ($null -ne $entry) {
+            $entry.Close()
+            return $true
+        }
+    } finally {
+        $hive.Close()
+    }
+    return Test-StoreHandedOver
+}
+
+# Refuses what would make or remove a store for one user while an install for
+# every user holds C:\nix, whose store is the service's.
+function Assert-NoDaemonInstall {
+    if (Test-DaemonInstall) {
+        throw 'nova-nix is installed for every user of this machine, and its store belongs to its service: remove that install with -Daemon -Uninstall, from an elevated PowerShell, before installing for one user, setting up a store here or removing it'
+    }
+}
+
+# ---------------------------------------------------------------------------
+# The program of an install for every user
+# ---------------------------------------------------------------------------
+#
+# Every node of the unpacked archive is made Administrators' before it is moved
+# into place. A folder an elevated administrator makes, and what is unpacked
+# into it, can be owned by that administrator's own account, which nova-nix
+# refuses as an owner of the program, and which could change the list of what it
+# owns. The owner is written through a handle that does not follow a link, so
+# one in the tree is changed itself. It is a type of its own, since a session
+# that has run another copy of this script has NovaNix.Entry loaded already, and
+# Add-Type cannot replace it.
+
+$NovaNixProgramSource = @'
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+namespace NovaNix
+{
+    public static class ProgramTree
+    {
+        private const uint ReadAttributes = 0x00000080;
+        private const uint WriteOwner = 0x00080000;
+        private const uint ShareAll = 0x00000007;
+        private const uint OpenExisting = 3;
+        private const uint OpenReparsePoint = 0x00200000;
+        private const uint BackupSemantics = 0x02000000;
+        private const int FileObject = 1;
+        private const uint OwnerInformation = 0x00000001;
+        private const uint DirectoryAttribute = 0x00000010;
+        private const uint ReparsePointAttribute = 0x00000400;
+        private const string LongPathPrefix = @"\\?\";
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FileTime
+        {
+            public uint Low;
+            public uint High;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FileInformation
+        {
+            public uint Attributes;
+            public FileTime Created;
+            public FileTime Accessed;
+            public FileTime Written;
+            public uint VolumeSerialNumber;
+            public uint SizeHigh;
+            public uint SizeLow;
+            public uint Links;
+            public uint IndexHigh;
+            public uint IndexLow;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out FileInformation information);
+
+        [DllImport("advapi32.dll")]
+        private static extern uint SetSecurityInfo(SafeFileHandle handle, int type, uint information, byte[] owner, IntPtr group, IntPtr dacl, IntPtr sacl);
+
+        // Makes the SID, in binary form, the owner of the entry at root and of
+        // every entry below it. A link is changed itself and not followed, and
+        // a directory is listed only where the handle that changed it shows it
+        // to be a directory and not a link.
+        public static void SetOwner(string root, byte[] owner)
+        {
+            Stack<string> pending = new Stack<string>();
+            pending.Push(root);
+            while (pending.Count > 0)
+            {
+                string path = pending.Pop();
+                uint attributes = SetOwnerOf(path, owner);
+                if ((attributes & DirectoryAttribute) != 0 && (attributes & ReparsePointAttribute) == 0)
+                {
+                    foreach (string child in Directory.GetFileSystemEntries(path))
+                    {
+                        pending.Push(child);
+                    }
+                }
+            }
+        }
+
+        // Whether two paths lead to one file, as Windows identifies it: on the
+        // same volume with the same index, whatever links or spellings the
+        // paths go through. False where either cannot be opened.
+        public static bool SameFile(string first, string second)
+        {
+            FileInformation one;
+            FileInformation other;
+            return Identify(first, out one) && Identify(second, out other)
+                && one.VolumeSerialNumber == other.VolumeSerialNumber
+                && one.IndexHigh == other.IndexHigh
+                && one.IndexLow == other.IndexLow;
+        }
+
+        private static bool Identify(string path, out FileInformation information)
+        {
+            information = new FileInformation();
+            string name = path.StartsWith(LongPathPrefix, StringComparison.Ordinal) ? path : LongPathPrefix + path;
+            using (SafeFileHandle handle = CreateFileW(name, ReadAttributes, ShareAll, IntPtr.Zero, OpenExisting, BackupSemantics, IntPtr.Zero))
+            {
+                return !handle.IsInvalid && GetFileInformationByHandle(handle, out information);
+            }
+        }
+
+        private static uint SetOwnerOf(string path, byte[] owner)
+        {
+            string name = path.StartsWith(LongPathPrefix, StringComparison.Ordinal) ? path : LongPathPrefix + path;
+            using (SafeFileHandle handle = CreateFileW(name, ReadAttributes | WriteOwner, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint | BackupSemantics, IntPtr.Zero))
+            {
+                if (handle.IsInvalid)
+                {
+                    throw new InvalidOperationException(path + " cannot be opened to make Administrators its owner (Windows error " + Marshal.GetLastWin32Error() + ")");
+                }
+                FileInformation information;
+                if (!GetFileInformationByHandle(handle, out information))
+                {
+                    throw new InvalidOperationException("the attributes of " + path + " cannot be read (Windows error " + Marshal.GetLastWin32Error() + ")");
+                }
+                uint error = SetSecurityInfo(handle, FileObject, OwnerInformation, owner, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+                if (error != 0)
+                {
+                    throw new InvalidOperationException("Administrators could not be made the owner of " + path + " (Windows error " + error + ")");
+                }
+                return information.Attributes;
+            }
+        }
+    }
+}
+'@
+
+function Import-ProgramNative {
+    if (-not ('NovaNix.ProgramTree' -as [type])) {
+        Add-Type -TypeDefinition $NovaNixProgramSource
+    }
+}
+
+# The owner and protected list a folder of the program is made with: the
+# descriptor $NovaNixProgramSddl spells out.
+function Get-ProgramSecurity {
+    $security = [System.Security.AccessControl.DirectorySecurity]::new()
+    $security.SetSecurityDescriptorSddlForm($NovaNixProgramSddl)
+    return $security
+}
+
+# Makes Administrators the owner of the unpacked program, every node of it.
+function Protect-ProgramTree([string]$Path) {
+    Import-ProgramNative
+    $administrators = (Get-StoreIdentity).Administrators
+    $sid = [byte[]]::new($administrators.BinaryLength)
+    $administrators.GetBinaryForm($sid, 0)
+    [NovaNix.ProgramTree]::SetOwner($Path, $sid)
+}
+
+# Writes the program's list, protected, to its folder once it is in place. The
+# nodes below carry what they inherited from the scratch folder it was unpacked
+# in, which is this list, and the folder takes nothing from Program Files.
+function Protect-ProgramRoot {
+    Protect-Directory -Path $NovaNixRoot -Descriptor ([System.Security.AccessControl.RawSecurityDescriptor]::new($NovaNixProgramSddl))
+}
+
+# ---------------------------------------------------------------------------
+# The service
+# ---------------------------------------------------------------------------
+
+# Waits until a service is in one of the states given, and answers the state it
+# is in then: another one when the time ran out.
+function Wait-ServiceState($Service, [string[]]$Until, [int]$Seconds) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+    $Service.Refresh()
+    while ($Until -notcontains $Service.Status.ToString() -and [DateTime]::UtcNow -lt $deadline) {
+        Start-Sleep -Milliseconds $NovaNixServicePollMilliseconds
+        $Service.Refresh()
+    }
+    return $Service.Status.ToString()
+}
+
+# Stops the service, which waits for the builds it is running to end first, and
+# answers whether it was running. A service that has not stopped in time is
+# refused before anything of the install has changed; it was asked to stop, so
+# it may still stop once its builds end.
+function Stop-DaemonService {
+    [CmdletBinding(SupportsShouldProcess)]
+    [OutputType([bool])]
+    param()
+
+    $service = Get-Service -Name $NovaNixServiceName -ErrorAction SilentlyContinue
+    if ($null -eq $service -or $service.Status -eq 'Stopped') {
+        return $false
+    }
+    if (-not $PSCmdlet.ShouldProcess($NovaNixServiceName, 'Stop')) {
+        return $false
+    }
+    Write-Step "Stopping the $NovaNixServiceName service, which lets the builds it is running end first"
+    $settled = Wait-ServiceState -Service $service -Until @('Running', 'Stopped', 'StopPending') -Seconds $NovaNixServiceStartSeconds
+    if ($settled -eq 'Running') {
+        $service.Stop()
+    }
+    $status = Wait-ServiceState -Service $service -Until @('Stopped') -Seconds $NovaNixServiceStopSeconds
+    if ($status -ne 'Stopped') {
+        throw "the $NovaNixServiceName service is still $status $NovaNixServiceStopSeconds seconds after it was asked to stop, which builds it is running may be keeping it from; nothing of the install has changed, but the service may stop once they end: run this again then, or start it with Start-Service $NovaNixServiceName"
+    }
+    return $true
+}
+
+# Starts the service and waits for it to run. Its own account is checked by
+# nova-nix's checks at every start, and the event log says which fails.
+function Start-DaemonService {
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+
+    if (-not $PSCmdlet.ShouldProcess($NovaNixServiceName, 'Start')) {
+        return
+    }
+    $service = Get-Service -Name $NovaNixServiceName
+    $events = "its messages are in the Application event log, under the source $NovaNixServiceName"
+    try {
+        if ($service.Status -eq 'Stopped') {
+            $service.Start()
+        }
+    } catch [System.InvalidOperationException] {
+        $cause = if ($null -ne $_.Exception.InnerException) { $_.Exception.InnerException } else { $_.Exception }
+        throw "the $NovaNixServiceName service did not start: $($cause.Message); $events"
+    }
+    $status = Wait-ServiceState -Service $service -Until @('Running', 'Stopped') -Seconds $NovaNixServiceStartSeconds
+    if ($status -ne 'Running') {
+        throw "the $NovaNixServiceName service is $status $NovaNixServiceStartSeconds seconds after it was started; $events"
+    }
+    Write-Step "The $NovaNixServiceName service is running"
+}
+
+# Runs nova-nix, showing what it prints as it prints it, and throws what it
+# wrote to its error stream where it fails. Windows PowerShell 5.1 turns a native
+# command's output on the error stream into a terminating error while the error
+# preference is Stop, which would end the command's output at its first line.
+function Invoke-NovaNixCommand([string]$Executable, [string[]]$Arguments) {
+    $ErrorActionPreference = 'Continue'
+    $errors = [System.Collections.Generic.List[string]]::new()
+    & $Executable @Arguments 2>&1 | ForEach-Object {
+        if ($_ -is [System.Management.Automation.ErrorRecord]) {
+            $errors.Add($_.ToString())
+        }
+        Write-Step $_.ToString()
+    }
+    if ($LASTEXITCODE -ne 0) {
+        $detail = if ($errors.Count -gt 0) { ": $($errors -join ' ')" } else { '' }
+        throw "nova-nix $($Arguments -join ' ') ended with exit code $LASTEXITCODE$detail"
+    }
+}
+
+# Warns about Developer Mode, which the service and its builds need to make
+# symbolic links: they are not elevated, whatever this shell is.
+function Write-DaemonSymlinkWarning {
+    if (-not (Test-DeveloperMode)) {
+        Write-Warning 'nova-nix makes symbolic links, which the service and the accounts it builds as may make only in Developer Mode. Turn on Developer Mode in Settings, under For developers, or downloading or building a path that holds a link fails.'
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Install and uninstall for every user
+# ---------------------------------------------------------------------------
+
+# Puts the unpacked program in place of the install, with the service stopped
+# for it, since a folder cannot be replaced while a program runs from it. An
+# install that cannot be replaced stays as it was, and the service is started
+# again.
+function Install-DaemonProgram([string]$Staged) {
+    $wasRunning = Stop-DaemonService
+    try {
+        Move-Install -Staged $Staged
+    } catch {
+        $reason = $_.Exception.Message
+        if ($wasRunning) {
+            try {
+                Start-DaemonService
+            } catch {
+                Write-Warning "the $NovaNixServiceName service could not be started again: $($_.Exception.Message)"
+            }
+        }
+        throw "the install in $NovaNixRoot could not be replaced: $reason; if a program is running from that folder, or a terminal is in it, close it, then run this again"
+    }
+}
+
+# What an error says of the service where it is registered and not running, as
+# an install that stopped after its program was replaced leaves it: the way to
+# start it. Nothing where it runs or is not registered.
+function Get-StoppedServiceNote {
+    $service = Get-Service -Name $NovaNixServiceName -ErrorAction SilentlyContinue
+    if ($null -eq $service -or $service.Status -eq 'Running') {
+        return ''
+    }
+    return "; the $NovaNixServiceName service is $($service.Status), and Start-Service $NovaNixServiceName starts it"
+}
+
+# Protects the program's folder, puts it in the machine Path, with the profile's
+# bin directory ahead of it, and has nova-nix register its service and hand the
+# store over.
+function Install-DaemonService {
+    Protect-ProgramRoot
+    Add-PathEntry -Scope Machine -Directory $NovaNixProfileBin -Position Last
+    Add-PathEntry -Scope Machine -Directory (Join-Path $NovaNixRoot 'bin') -Position Last
+    Invoke-NovaNixCommand -Executable (Join-Path $NovaNixRoot 'bin\nova-nix.exe') -Arguments @('daemon', 'install', '--store', $NovaNixStore)
+}
+
+# Everything that can refuse runs before anything outside the scratch folder
+# changes: this script's checks first, then nova-nix's own, which it makes of
+# the unpacked program without changing anything. What changes after that is
+# not rolled back: where it stops, the message says how to finish it or to
+# remove it.
+function Install-NovaNixDaemon([string]$Version, [string]$From) {
+    Assert-DaemonHost
+    Assert-InstallRoot 'exists and does not hold a nova-nix install; move it away, then run this again'
+    Assert-NoUserInstall
+    Assert-ServiceRegistration
+    Assert-DaemonStore
+    $uninstaller = Get-InstallerSource
+    if (-not $From) {
+        if (-not $Version) {
+            $Version = Get-LatestVersion
+        }
+        Assert-DaemonRelease $Version
+    }
+    # Beside the install, so the unpacked archive moves into place by renaming,
+    # and made with its owner and list in one call, so that it never exists with
+    # what Program Files would give it.
+    $scratch = Join-Path (Split-Path -Parent $NovaNixRoot) ('.nova-nix-' + [guid]::NewGuid().ToString('N'))
+    Initialize-ProtectedDirectory -Path $scratch -Security (Get-ProgramSecurity)
+    try {
+        $release = Expand-Release -Scratch $scratch -Version $Version -From $From
+        $reported = $release.Reported
+        Assert-DaemonRelease $reported.Substring($NovaNixReportPrefix.Length)
+        if ($null -ne $uninstaller) {
+            Write-Uninstaller -Staged $release.Staged -Source $uninstaller
+        }
+        Protect-ProgramTree -Path $release.Staged
+        Write-Step 'Checking what the service needs of this machine'
+        Invoke-NovaNixCommand -Executable (Join-Path $release.Staged 'bin\nova-nix.exe') -Arguments @('daemon', 'install', '--store', $NovaNixStore, '--dry-run')
+        Install-DaemonProgram -Staged $release.Staged
+        try {
+            Install-DaemonService
+        } catch {
+            throw "$($_.Exception.Message); the install in $NovaNixRoot is not set up: run this again to finish it, or with -Daemon -Uninstall to remove it$(Get-StoppedServiceNote)"
+        }
+    } finally {
+        Remove-Scratch $scratch
+    }
+    Register-InstalledApp -Release $reported.Substring($NovaNixReportPrefix.Length) -HasUninstaller ($null -ne $uninstaller) -Daemon
+    Start-DaemonService
+    Write-DaemonSymlinkWarning
+    Write-Step "$reported is installed in $NovaNixRoot, for every user."
+    Write-Step 'Open a new terminal to use it.'
+}
+
+# Shows the store to be this user's after nova-nix has handed it back, which is
+# when its nodes stop being the service's and so can be told from another
+# account's, and before anything of it is removed. A refusal says what is gone,
+# since nova-nix has taken the service down by then.
+function Assert-HandedBackStoreOwned {
+    try {
+        Assert-ExistingStoreOwned
+    } catch {
+        throw "$($_.Exception.Message); the service and the build accounts are removed, and the program and the store are left"
+    }
+}
+
+# Everything that can refuse runs before anything is removed, so a refusal
+# leaves the install as it was, the service running: this script's checks, then
+# nova-nix's own, which it makes without changing anything. The store is
+# checked once nova-nix has handed it back, and before it is removed.
+function Uninstall-NovaNixDaemon([switch]$RemoveStore, [switch]$Kept) {
+    Assert-DaemonHost -Removal
+    Assert-InstallRoot 'does not hold a nova-nix install; leaving it in place' -Kept:$Kept -Daemon
+    Assert-ServiceRegistration
+    $executable = Join-Path $NovaNixRoot 'bin\nova-nix.exe'
+    $installed = Test-Path -LiteralPath $executable -PathType Leaf
+    if (-not $installed -and ($null -ne (Get-ServiceCommand) -or (Test-StoreHandedOver))) {
+        throw "the $NovaNixServiceName service or its store is set up, and only the nova-nix that set them up can take them down, which is not in $NovaNixRoot; run this with -Daemon to put it back, then with -Daemon -Uninstall"
+    }
+    if ($installed) {
+        Write-Step 'Checking what removing the service needs of this machine'
+        Invoke-NovaNixCommand -Executable $executable -Arguments @('daemon', 'uninstall', '--store', $NovaNixStore, '--dry-run')
+        Invoke-NovaNixCommand -Executable $executable -Arguments @('daemon', 'uninstall', '--store', $NovaNixStore)
+    }
+    if ($RemoveStore) {
+        Assert-HandedBackStoreOwned
+    }
+    try {
+        Uninstall-DaemonProgram -RemoveStore:$RemoveStore
+    } catch {
+        throw "$($_.Exception.Message); run this again to finish removing nova-nix"
+    }
+}
+
+# Removes what the install put outside the service: the program, its Path
+# entries and its entry in the installed apps, and with -RemoveStore the store,
+# which nova-nix has handed back to the account that runs this.
+function Uninstall-DaemonProgram([switch]$RemoveStore) {
+    Move-OutOfInstall
+    Remove-PathEntry -Scope Machine -Directories @((Join-Path $NovaNixRoot 'bin'), $NovaNixProfileBin)
+    if (Test-Path -LiteralPath $NovaNixRoot) {
+        Remove-Install -Daemon
+        Write-Step "Removed $NovaNixRoot"
+    } else {
+        Write-Step "nova-nix is not installed in $NovaNixRoot"
+    }
+    Unregister-NovaNix -Daemon
+    if (-not $RemoveStore) {
+        if (Test-Path -LiteralPath $NovaNixStore) {
+            Write-Step "The store in $NovaNixStore is kept; -Daemon -Uninstall -RemoveStore removes it"
+        }
+        return
+    }
+    Uninstall-NovaNixStore
+}
+
+# Runs the uninstaller an install for every user keeps again with an elevated
+# token, which Windows asks the user to allow, and waits for it. It is what
+# Settings' Uninstall does when it starts the uninstaller without one: removing
+# the service takes an administrator.
+function Invoke-ElevatedUninstall([string]$Uninstaller, [switch]$RemoveStore) {
+    $shell = Join-Path ([Environment]::SystemDirectory) $NovaNixUninstallShell
+    $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$Uninstaller`"", '-Uninstall')
+    if ($RemoveStore) {
+        $arguments += '-RemoveStore'
+    }
+    $process = Start-Process -FilePath $shell -ArgumentList $arguments -Verb RunAs -Wait -PassThru
+    if ($process.ExitCode -ne 0) {
+        throw "the uninstall ended with exit code $($process.ExitCode); run the installer with -Daemon -Uninstall from an elevated PowerShell to see why"
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Running the installer
+# ---------------------------------------------------------------------------
+
+function Invoke-NovaNixInstaller([string]$Version, [string]$From, [switch]$StoreOnly, [switch]$Uninstall, [switch]$RemoveStore, [switch]$Daemon) {
     $ErrorActionPreference = 'Stop'
     # Windows PowerShell redraws its progress bar for every chunk a download
     # writes, which slows the download many times over.
@@ -2413,7 +3223,7 @@ function Invoke-NovaNixInstaller([string]$Version, [string]$From, [switch]$Store
     $sessionProtocols = [System.Net.ServicePointManager]::SecurityProtocol
     [System.Net.ServicePointManager]::SecurityProtocol = $sessionProtocols -bor [System.Net.SecurityProtocolType]::Tls12
     try {
-        Invoke-InstallerAction -Version $Version -From $From -StoreOnly:$StoreOnly -Uninstall:$Uninstall -RemoveStore:$RemoveStore
+        Invoke-InstallerAction -Version $Version -From $From -StoreOnly:$StoreOnly -Uninstall:$Uninstall -RemoveStore:$RemoveStore -Daemon:$Daemon
     } finally {
         [System.Net.ServicePointManager]::SecurityProtocol = $sessionProtocols
     }
@@ -2421,18 +3231,20 @@ function Invoke-NovaNixInstaller([string]$Version, [string]$From, [switch]$Store
 
 # Checks the arguments and runs the install, the store setup or the
 # uninstall they ask for.
-function Invoke-InstallerAction([string]$Version, [string]$From, [switch]$StoreOnly, [switch]$Uninstall, [switch]$RemoveStore) {
+function Invoke-InstallerAction([string]$Version, [string]$From, [switch]$StoreOnly, [switch]$Uninstall, [switch]$RemoveStore, [switch]$Daemon) {
     # The uninstaller an install keeps only uninstalls, and the install it
     # removes is the one that holds it: the folder it is in replaces the one
-    # found from LOCALAPPDATA for every function this one calls.
+    # found from LOCALAPPDATA for every function this one calls, and says
+    # whether that is an install for every user, which it removes as such.
     $kept = Get-UninstallerRoot
     if ($null -ne $kept) {
         Initialize-ModulePath
-        if ($Version -or $From -or $StoreOnly) {
-            throw "$NovaNixUninstallerName only uninstalls: it takes -RemoveStore, and no -Version, -From or -StoreOnly"
+        if ($Version -or $From -or $StoreOnly -or $Daemon) {
+            throw "$NovaNixUninstallerName only uninstalls: it takes -RemoveStore, and no -Version, -From, -StoreOnly or -Daemon"
         }
         $NovaNixRoot = $kept
         $Uninstall = $true
+        $Daemon = Test-DaemonRoot $kept
     }
     if ($Version -eq 'latest') {
         $Version = ''
@@ -2455,6 +3267,9 @@ function Invoke-InstallerAction([string]$Version, [string]$From, [switch]$StoreO
     if ($StoreOnly -and ($From -or $Version)) {
         throw '-StoreOnly takes no -Version or -From'
     }
+    if ($StoreOnly -and $Daemon) {
+        throw '-StoreOnly and -Daemon cannot be used together'
+    }
     if ($RemoveStore -and -not $Uninstall) {
         throw '-RemoveStore goes with -Uninstall'
     }
@@ -2465,6 +3280,11 @@ function Invoke-InstallerAction([string]$Version, [string]$From, [switch]$StoreO
     if (-not $Uninstall) {
         Assert-ReleaseRunnable
     }
+    # What makes or removes a store for one user is not let go on where the
+    # store is the service's. Removing nova-nix for one user takes no store.
+    if (-not $Daemon -and ($StoreOnly -or -not $Uninstall -or $RemoveStore)) {
+        Assert-NoDaemonInstall
+    }
     # The store is all -StoreOnly sets up, so it needs no install folder.
     if ($StoreOnly) {
         Assert-ExistingStoreOwned
@@ -2472,15 +3292,30 @@ function Invoke-InstallerAction([string]$Version, [string]$From, [switch]$StoreO
         Write-SymlinkWarning
         return
     }
+    $unset = 'LOCALAPPDATA'
+    if ($Daemon) {
+        $NovaNixRoot = $NovaNixDaemonRoot
+        $unset = 'ProgramW6432'
+    }
     if (-not $NovaNixRoot) {
-        throw 'LOCALAPPDATA is not set, so there is no folder to install nova-nix in'
+        throw "$unset is not set, so there is no folder to install nova-nix in"
     }
 
-    if ($Uninstall) {
+    if ($Daemon -and $Uninstall -and $null -ne $kept -and -not (Test-Elevated)) {
+        # The elevated process removes the folder this one waits in, if it is
+        # in it, and Windows does not remove a folder that is a process's
+        # working directory.
+        Move-OutOfInstall
+        Invoke-ElevatedUninstall -Uninstaller (Join-Path $kept $NovaNixUninstallerName) -RemoveStore:$RemoveStore
+    } elseif ($Daemon -and $Uninstall) {
+        Uninstall-NovaNixDaemon -RemoveStore:$RemoveStore -Kept:($null -ne $kept)
+    } elseif ($Daemon) {
+        Install-NovaNixDaemon -Version $Version -From $From
+    } elseif ($Uninstall) {
         Uninstall-NovaNix -RemoveStore:$RemoveStore -Kept:($null -ne $kept)
     } else {
         Install-NovaNix -Version $Version -From $From
     }
 }
 
-Invoke-NovaNixInstaller -Version $Version -From $From -StoreOnly:$StoreOnly -Uninstall:$Uninstall -RemoveStore:$RemoveStore
+Invoke-NovaNixInstaller -Version $Version -From $From -StoreOnly:$StoreOnly -Uninstall:$Uninstall -RemoveStore:$RemoveStore -Daemon:$Daemon
