@@ -167,6 +167,7 @@ tee=/usr/bin/tee
 touch=/usr/bin/touch
 mktemp=/usr/bin/mktemp
 find=/usr/bin/find
+root_curl=/usr/bin/curl
 sh=/bin/sh
 cat=/bin/cat
 mkdir=/bin/mkdir
@@ -368,16 +369,26 @@ sha256_of() {
   printf '%s\n' "${sum%% *}" | tr 'A-F' 'a-f'
 }
 
-# Checks the archive against the one line of SHA256SUMS that names it. The
-# name is compared as a string, since it is full of dots a pattern would let
-# match anything.
-verify() {
-  expected=$(awk -v name="${archive}" '{ file = $2; sub(/^\*/, "", file); if (file == name) print $1 }' \
-    "${scratch}/SHA256SUMS" | tr 'A-F' 'a-f') || die "could not read SHA256SUMS"
-  case ${expected} in
+# Prints the checksum that the SHA256SUMS file $1 lists for the archive, in
+# lower case, or dies when it lists none or more than one. The name is compared
+# as a string, since it is full of dots a pattern would let match anything. The
+# file is read as root once root access is checked, so it can be one only root
+# can read.
+checksum_listed() {
+  listing=$(root_view "${cat}" "$1") || die "could not read $1"
+  listed=$(printf '%s\n' "${listing}" \
+    | awk -v name="${archive}" '{ file = $2; sub(/^\*/, "", file); if (file == name) print $1 }' \
+    | tr 'A-F' 'a-f') || die "could not read SHA256SUMS"
+  case ${listed} in
     '') die "SHA256SUMS lists no checksum for ${archive}" ;;
     *[!0-9a-f]*) die "SHA256SUMS does not list exactly one checksum for ${archive}" ;;
   esac
+  printf '%s\n' "${listed}"
+}
+
+# Checks the archive against the one line of SHA256SUMS that names it.
+verify() {
+  expected=$(checksum_listed "${scratch}/SHA256SUMS") || exit 1
   actual=$(sha256_of "${scratch}/${archive}") || exit 1
   if [ "${actual}" != "${expected}" ]; then
     die "${archive} does not match its checksum in SHA256SUMS (expected ${expected}, got ${actual}); refusing to install it"
@@ -1580,6 +1591,7 @@ find_linux_tools() {
   sha256sum=$(tool_path sha256sum) || missing="${missing} sha256sum"
   setfacl=$(tool_path setfacl) || setfacl=
   getfacl=$(tool_path getfacl) || getfacl=
+  root_curl=$(tool_path curl) || root_curl=
   command -v getent >/dev/null 2>&1 || missing="${missing} getent"
   [ -z "${missing}" ] || die "the install needs${missing}, which this machine does not have"
 }
@@ -1594,6 +1606,14 @@ check_daemon_tools() {
         || die "the install needs ${dscl} and ${dseditgroup}, which this machine does not have"
       ;;
   esac
+}
+
+# Dies unless root has a curl to download nova-nix with, when the release is not
+# in a folder --from names.
+check_root_curl() {
+  if [ -z "${from}" ] && [ ! -x "${root_curl}" ]; then
+    die "the install has root download nova-nix, which needs curl in /usr/bin or /bin; install it, or give the release's folder with --from"
+  fi
 }
 
 # Dies unless this machine can run the daemon.
@@ -2656,6 +2676,7 @@ check_daemon_install() {
   if is_install "${root}"; then
     die "nova-nix is installed for $(id -un) alone in ${root}; remove it with install.sh --uninstall, which keeps the store, then run this again to give the store to every user"
   fi
+  check_root_curl
   check_system_config
   check_build_accounts
   case ${os} in
@@ -2686,25 +2707,62 @@ root_sha256() {
   printf '%s\n' "${sum%% *}" | tr 'A-F' 'a-f'
 }
 
-# Copies the verified archive into a directory beside where the program goes,
-# which only root can enter, checks the copy against the checksum SHA256SUMS
-# lists, unpacks the copy there as root, and runs the nova-nix in it. The file in
-# this user's directory passed the checks of verify, and can be replaced before
-# root reads it; the copy cannot. Root's tar reads root's file, and the user's
-# file reaches root through stdin, so no path this user names reaches root.
+# Runs curl as root to save the URL $2 in the file $1. Root's environment
+# holds no proxy settings, so the ones curl reads are passed on by name.
+root_download() {
+  download_file=$1
+  download_url=$2
+  set -- "${env}"
+  for proxy_variable in https_proxy HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY; do
+    eval "proxy_value=\${${proxy_variable}:-}"
+    if [ -n "${proxy_value}" ]; then
+      set -- "$@" "${proxy_variable}=${proxy_value}"
+    fi
+  done
+  as_root "$@" "${root_curl}" --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+    --retry "${download_retries}" --output "${download_file}" "${download_url}" \
+    || die "downloading ${download_url} as root failed"
+}
+
+# Puts the archive and its SHA256SUMS in the staging directory, which only root
+# can enter: root copies them from the folder --from names, or downloads them,
+# so that the checksum the archive is checked against is not one that code
+# running as this user could have swapped with the archive, as it could in the
+# directory they were first fetched into.
+fetch_staged_release() {
+  if [ -n "${from}" ]; then
+    as_root "${tee}" "${staged_archive}" <"${from}/${archive}" >/dev/null \
+      || die "could not copy ${from}/${archive} into ${daemon_stage}"
+    as_root "${tee}" "${staged_sums}" <"${from}/SHA256SUMS" >/dev/null \
+      || die "could not copy ${from}/SHA256SUMS into ${daemon_stage}"
+  else
+    root_download "${staged_archive}" "${base}/${archive}"
+    root_download "${staged_sums}" "${base}/SHA256SUMS"
+  fi
+}
+
+# Puts the release in a directory beside where the program goes, which only root
+# can enter, checks the archive there against the checksum that the SHA256SUMS
+# there lists, unpacks it there as root, and runs the nova-nix in it. What the
+# earlier run of verify checked is in this user's directory, where code running
+# as this user could replace it, so nothing of it is used but the version it
+# reported, which the program here must report too. Root's tar reads root's file,
+# and a file of this user's reaches root through stdin, so no path this user
+# names reaches root.
 stage_program() {
   daemon_stage=$(as_root "${mktemp}" -d "${daemon_root}.new.XXXXXX") \
     || die "could not create a directory beside ${daemon_root}"
   staged_archive=${daemon_stage}/.${archive}
-  as_root "${tee}" "${staged_archive}" <"${scratch}/${archive}" >/dev/null \
-    || die "could not copy ${archive} into ${daemon_stage}"
+  staged_sums=${daemon_stage}/.SHA256SUMS
+  fetch_staged_release
+  staged_expected=$(checksum_listed "${staged_sums}") || exit 1
   copied=$(root_sha256 "${staged_archive}") || exit 1
-  if [ "${copied}" != "${expected}" ]; then
-    die "the copy of ${archive} in ${daemon_stage} does not match its checksum in SHA256SUMS (expected ${expected}, got ${copied}); refusing to install it"
+  if [ "${copied}" != "${staged_expected}" ]; then
+    die "${archive} in ${daemon_stage} does not match its checksum in SHA256SUMS (expected ${staged_expected}, got ${copied}); refusing to install it"
   fi
   as_root "${tar}" -xzf "${staged_archive}" -C "${daemon_stage}" --strip-components=1 --no-same-owner \
     || die "could not unpack ${archive} into ${daemon_stage}"
-  as_root "${rm}" -f "${staged_archive}" || die "could not remove ${staged_archive}"
+  as_root "${rm}" -f "${staged_archive}" "${staged_sums}" || die "could not remove ${staged_archive}"
   as_root "${chown}" -R -h 0:0 "${daemon_stage}" || die "could not give ${daemon_stage} to root"
   as_root "${chmod}" -R go-w "${daemon_stage}" || die "could not remove the write bits of ${daemon_stage}"
   as_root "${chmod}" 0755 "${daemon_stage}" || die "could not set the mode of ${daemon_stage}"
