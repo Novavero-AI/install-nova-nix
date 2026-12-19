@@ -4019,6 +4019,376 @@ jobs:
           if ($scratch.Count -ne 0) { throw "refusing left a scratch folder: $($scratch.Name -join ', ')" }
           Remove-Item -LiteralPath 'C:\nix' -Recurse
 
+  # The store on another disk, set up as the README's section on it says: an
+  # NTFS volume mounted at C:\nix, whose root is given to Administrators and
+  # closed to other users through a drive letter that is then taken away. A
+  # virtual disk stands in for the disk. Each refusal the README's steps put
+  # right is checked on the way, and changes nothing.
+  install-ps1-volume:
+    name: install.ps1 with the store on another disk (${{ matrix.shell }})
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    runs-on: windows-latest
+    # GNU Hello is substituted, never built, so the job is short.
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      RELEASE: ${{ needs.version.outputs.release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The owner and DACL of an entry read as the entry itself, through the
+      # Windows API and not the installer: icacls and Get-Acl given C:\nix
+      # read the folder a volume is mounted in, and the volume's root is read
+      # by the volume's own name.
+      - name: Write the helper that reads an entry's security as itself
+        shell: pwsh
+        run: |
+          $helper = Join-Path $env:RUNNER_TEMP 'EntryProbe.cs'
+          Set-Content -LiteralPath $helper -Value @'
+          using System;
+          using System.ComponentModel;
+          using System.Runtime.InteropServices;
+          using System.Security.AccessControl;
+          using Microsoft.Win32.SafeHandles;
+
+          public static class EntryProbe
+          {
+              private const uint ReadAttributes = 0x00000080;
+              private const uint ReadControl = 0x00020000;
+              private const uint ShareAll = 7;
+              private const uint OpenExisting = 3;
+              private const uint BackupSemantics = 0x02000000;
+              private const uint OpenReparsePoint = 0x00200000;
+              private const uint OwnerInformation = 0x00000001;
+              private const uint DaclInformation = 0x00000004;
+
+              [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+              private static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+
+              [DllImport("advapi32.dll", SetLastError = true)]
+              private static extern bool GetKernelObjectSecurity(SafeFileHandle handle, uint information, byte[] descriptor, uint length, out uint needed);
+
+              [DllImport("advapi32.dll", SetLastError = true)]
+              private static extern bool SetKernelObjectSecurity(SafeFileHandle handle, uint information, byte[] descriptor);
+
+              private const uint WriteDac = 0x00040000;
+              private const uint ProtectedDaclInformation = 0x80000000;
+
+              private static SafeFileHandle Open(string path, uint access)
+              {
+                  SafeFileHandle handle = CreateFileW(path, access, ShareAll, IntPtr.Zero, OpenExisting, BackupSemantics | OpenReparsePoint, IntPtr.Zero);
+                  if (handle.IsInvalid)
+                  {
+                      int error = Marshal.GetLastWin32Error();
+                      handle.Dispose();
+                      throw new Win32Exception(error, path + " cannot be opened");
+                  }
+                  return handle;
+              }
+
+              // Writes a protected DACL to the entry at path itself, by the call
+              // that changes it alone and passes nothing on to what it holds.
+              public static void SetDacl(string path, string sddl)
+              {
+                  RawSecurityDescriptor descriptor = new RawSecurityDescriptor(sddl);
+                  byte[] binary = new byte[descriptor.BinaryLength];
+                  descriptor.GetBinaryForm(binary, 0);
+                  using (SafeFileHandle handle = Open(path, ReadAttributes | ReadControl | WriteDac))
+                  {
+                      if (!SetKernelObjectSecurity(handle, DaclInformation | ProtectedDaclInformation, binary))
+                      {
+                          throw new Win32Exception(Marshal.GetLastWin32Error(), "the DACL of " + path + " cannot be written");
+                      }
+                  }
+              }
+
+              public static RawSecurityDescriptor Read(string path)
+              {
+                  using (SafeFileHandle handle = Open(path, ReadAttributes | ReadControl))
+                  {
+                      uint needed;
+                      GetKernelObjectSecurity(handle, OwnerInformation | DaclInformation, null, 0, out needed);
+                      byte[] binary = new byte[needed];
+                      if (!GetKernelObjectSecurity(handle, OwnerInformation | DaclInformation, binary, needed, out needed))
+                      {
+                          throw new Win32Exception(Marshal.GetLastWin32Error(), "the security of " + path + " cannot be read");
+                      }
+                      return new RawSecurityDescriptor(binary, 0);
+                  }
+              }
+          }
+          '@
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "ENTRY_PROBE=$helper"
+
+      # diskpart makes the virtual disk's file, which the Storage module then
+      # attaches; neither needs Hyper-V.
+      - name: Attach an empty virtual disk
+        run: |
+          $vhd = Join-Path $env:RUNNER_TEMP 'store.vhdx'
+          $script = Join-Path $env:RUNNER_TEMP 'store-vhdx.txt'
+          Set-Content -LiteralPath $script -Encoding Ascii -Value "create vdisk file=`"$vhd`" maximum=8192 type=expandable"
+          diskpart /s $script
+          if ($LASTEXITCODE -ne 0) { throw "diskpart failed with $LASTEXITCODE" }
+          $disk = Mount-DiskImage -ImagePath $vhd -PassThru | Get-Disk
+          Initialize-Disk -Number $disk.Number -PartitionStyle GPT
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "DISK_NUMBER=$($disk.Number)"
+
+      - name: -StoreOnly makes C:\nix, empty
+        run: |
+          & ([scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))) -StoreOnly
+          if (@(Get-ChildItem -LiteralPath 'C:\nix' -Force).Count -ne 0) { throw 'C:\nix is not empty' }
+
+      - name: Make a new NTFS volume with a drive letter for now, and mount it at C:\nix
+        run: |
+          $partition = New-Partition -DiskNumber $env:DISK_NUMBER -UseMaximumSize -AssignDriveLetter
+          [void]($partition | Format-Volume -FileSystem NTFS -NewFileSystemLabel nix -Confirm:$false)
+          $partition | Add-PartitionAccessPath -AccessPath 'C:\nix\'
+          if (-not $partition.DriveLetter) { throw 'the volume has no drive letter' }
+          $root = "$($partition.DriveLetter):\"
+          $partition = Get-Partition -DiskNumber $env:DISK_NUMBER -PartitionNumber $partition.PartitionNumber
+          Write-Host "the volume's access paths: $($partition.AccessPaths -join ', ')"
+          if ($partition.AccessPaths -notcontains $root) { throw "the volume is not at $root" }
+          $volume = @($partition.AccessPaths | Where-Object { $_ -match '\A\\\\\?\\Volume\{[0-9A-Fa-f-]{36}\}\\\z' })
+          if ($volume.Count -ne 1) { throw "the volume is not named by one GUID path: $($partition.AccessPaths -join ', ')" }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "VOLUME=$($volume[0])"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "ROOT=$root"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "PARTITION_NUMBER=$($partition.PartitionNumber)"
+          Get-ChildItem -LiteralPath 'C:\nix' -Force | Format-Table -AutoSize Mode, Name | Out-String | Write-Host
+          Add-Type -Path $env:ENTRY_PROBE
+          Write-Host "C:\nix itself: $([EntryProbe]::Read('C:\nix').GetSddlForm('Owner, Access'))"
+          Write-Host "the volume's root: $([EntryProbe]::Read($volume[0]).GetSddlForm('Owner, Access'))"
+
+      # The service that formats a volume owns its root, which the installer
+      # refuses, naming the owner, and the README's next step gives it to
+      # Administrators.
+      - name: A new volume's root is refused for its owner, changing nothing
+        run: |
+          Add-Type -Path $env:ENTRY_PROBE
+          $before = [EntryProbe]::Read('C:\nix').GetSddlForm('Owner, Access') + "`n" + [EntryProbe]::Read($env:VOLUME).GetSddlForm('Owner, Access')
+          $refusal = $null
+          try { & ([scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))) -StoreOnly } catch { $refusal = $_.Exception.Message }
+          if ($null -eq $refusal) { throw "went ahead with a volume whose root another account owns" }
+          Write-Host "refused: $refusal"
+          if ($refusal -notmatch '\Athe root of the volume mounted at C:\\nix belongs to S-1-[0-9-]+, not to you, SYSTEM or Administrators') { throw "refused for another reason: $refusal" }
+          if ($refusal -notlike '*mount another volume at C:\nix*') { throw "the refusal does not say how to put it right: $refusal" }
+          $after = [EntryProbe]::Read('C:\nix').GetSddlForm('Owner, Access') + "`n" + [EntryProbe]::Read($env:VOLUME).GetSddlForm('Owner, Access')
+          if ($after -cne $before) { throw "the folder or the volume's root changed before refusing:`n$before`n$after" }
+
+      - name: Give the volume's root to Administrators, as the README says
+        run: |
+          icacls $env:ROOT /setowner '*S-1-5-32-544'
+          if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+
+      # A new volume's root lets other accounts change what is in it, which
+      # the installer refuses, naming an account whose grant the README's next
+      # step takes away: CREATOR OWNER, Users or Authenticated Users.
+      - name: A volume whose root other users can change is refused, changing nothing
+        run: |
+          Add-Type -Path $env:ENTRY_PROBE
+          $before = [EntryProbe]::Read('C:\nix').GetSddlForm('Owner, Access') + "`n" + [EntryProbe]::Read($env:VOLUME).GetSddlForm('Owner, Access')
+          $refusal = $null
+          try { & ([scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))) -StoreOnly } catch { $refusal = $_.Exception.Message }
+          if ($null -eq $refusal) { throw 'went ahead with a volume whose root others can change' }
+          Write-Host "refused: $refusal"
+          if ($refusal -notmatch '\Athe root of the volume mounted at C:\\nix lets (S-1-3-0|S-1-5-32-545|S-1-5-11) change it') { throw "refused for another reason: $refusal" }
+          if ($refusal -notlike '*mount another volume at C:\nix*') { throw "the refusal does not say how to put it right: $refusal" }
+          $after = [EntryProbe]::Read('C:\nix').GetSddlForm('Owner, Access') + "`n" + [EntryProbe]::Read($env:VOLUME).GetSddlForm('Owner, Access')
+          if ($after -cne $before) { throw "the folder or the volume's root changed before refusing:`n$before`n$after" }
+
+      - name: Close the volume's root to other users, as the README says
+        run: |
+          icacls $env:ROOT /remove:g '*S-1-3-0' '*S-1-5-32-545' '*S-1-5-11'
+          if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+          Add-Type -Path $env:ENTRY_PROBE
+          Write-Host "the volume's root: $([EntryProbe]::Read($env:VOLUME).GetSddlForm('Owner, Access'))"
+
+      # The drive letter is a second path to the store, which the installer
+      # refuses, naming it, until the README's next step takes it away.
+      - name: A volume with a drive letter as well is refused, changing nothing
+        run: |
+          Add-Type -Path $env:ENTRY_PROBE
+          $before = [EntryProbe]::Read('C:\nix').GetSddlForm('Owner, Access') + "`n" + [EntryProbe]::Read($env:VOLUME).GetSddlForm('Owner, Access')
+          $refusal = $null
+          try { & ([scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))) -StoreOnly } catch { $refusal = $_.Exception.Message }
+          if ($null -eq $refusal) { throw 'went ahead with a volume that has a drive letter as well' }
+          Write-Host "refused: $refusal"
+          if ($refusal -notlike "the volume mounted at C:\nix is also at $env:ROOT*") { throw "refused for another reason: $refusal" }
+          $after = [EntryProbe]::Read('C:\nix').GetSddlForm('Owner, Access') + "`n" + [EntryProbe]::Read($env:VOLUME).GetSddlForm('Owner, Access')
+          if ($after -cne $before) { throw "the folder or the volume's root changed before refusing:`n$before`n$after" }
+
+      - name: Take the volume's drive letter away, as the README says
+        run: |
+          $partition = Get-Partition -DiskNumber $env:DISK_NUMBER -PartitionNumber $env:PARTITION_NUMBER
+          $partition | Remove-PartitionAccessPath -AccessPath $env:ROOT
+          $partition = Get-Partition -DiskNumber $env:DISK_NUMBER -PartitionNumber $env:PARTITION_NUMBER
+          $paths = (@($partition.AccessPaths) | Sort-Object) -join ', '
+          $expected = (@('C:\nix\', $env:VOLUME) | Sort-Object) -join ', '
+          if ($paths -cne $expected) { throw "the volume's access paths are $paths, not $expected" }
+
+      - name: Install ${{ env.RELEASE }}
+        run: |
+          if ($env:VERSION -eq 'latest') {
+            Get-Content -Raw -LiteralPath install.ps1 | Invoke-Expression
+          } else {
+            & ([scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))) -Version $env:VERSION
+          }
+
+      # The nova-pkgs revision the release under test pins, which its own CI
+      # built and the cache was given, so GNU Hello is in the cache.
+      - name: Take the nova-pkgs revision ${{ env.RELEASE }} pins
+        shell: pwsh
+        run: |
+          $pin = Invoke-RestMethod -Uri "https://raw.githubusercontent.com/Novavero-AI/nova-nix/v$env:RELEASE/.github/nova-pkgs.json"
+          if ("$($pin.rev)" -notmatch '\A[0-9a-f]{40}\z') { Write-Error "v$env:RELEASE pins no nova-pkgs revision: $($pin | ConvertTo-Json -Compress)"; exit 1 }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "PINNED_PKGS=https://github.com/Novavero-AI/nova-pkgs/archive/$($pin.rev).tar.gz"
+
+      # A path a cache holds is substituted, nothing of its closure built, and
+      # one no cache holds is built, and each is on the volume, which its GUID
+      # path reaches without C:\nix.
+      - name: Substitute GNU Hello and build a derivation, onto the volume
+        shell: pwsh
+        env:
+          LC_ALL: C
+        run: |
+          $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+          $log = Join-Path $env:RUNNER_TEMP 'hello.log'
+          $hello = nova-nix build --nix-path "nova-pkgs=$env:PINNED_PKGS" '<nova-pkgs>' -A hello --no-out-link `
+            --substituter https://cache.novavero.ai `
+            --trusted-key cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ= 2> $log |
+            Select-Object -Last 1
+          if ($LASTEXITCODE -ne 0) { Get-Content -LiteralPath $log; Write-Error "nova-nix build of GNU Hello failed with exit code $LASTEXITCODE"; exit 1 }
+          # nova-nix tells how it realised each path on a line of its own: two
+          # spaces, the tag ([subst] or [build]), two spaces and the name.
+          $lines = @(Get-Content -LiteralPath $log)
+          $built = @($lines | Where-Object { $_ -match '\A  \[build\]  ' })
+          if ($built.Count -ne 0) { Write-Error "GNU Hello's closure was built, not substituted: $($built -join '; ')"; exit 1 }
+          if (@($lines | Where-Object { $_ -match '\A  \[subst\]  hello\r?\z' }).Count -ne 1) { Write-Error "GNU Hello was not substituted: $($lines -join '; ')"; exit 1 }
+          $got = (& (Join-Path $hello 'bin\hello.exe')) -join "`n"
+          if ($LASTEXITCODE -ne 0) { Write-Error "hello failed with exit code $LASTEXITCODE"; exit 1 }
+          if ($got -cne 'Hello, world!') { Write-Error "hello printed '$got'"; exit 1 }
+          $expr = Join-Path $env:RUNNER_TEMP 'built.nix'
+          [IO.File]::WriteAllText($expr, 'derivation { name = "built-on-the-volume"; system = builtins.currentSystem; builder = "cmd.exe"; args = [ "/c" "echo built on the volume>%out%" ]; }')
+          $built = nova-nix build --no-out-link $expr | Select-Object -Last 1
+          if ($LASTEXITCODE -ne 0) { Write-Error "nova-nix build of the derivation failed with exit code $LASTEXITCODE"; exit 1 }
+          if ((Get-Content -Raw -LiteralPath $built).Trim() -cne 'built on the volume') { Write-Error "$built holds something else"; exit 1 }
+          foreach ($out in $hello, $built) {
+            Write-Host "made: $out"
+            if (-not "$out".StartsWith('C:\nix\store\', [System.StringComparison]::OrdinalIgnoreCase)) { Write-Error "not a path in C:\nix\store: $out"; exit 1 }
+            $onVolume = $env:VOLUME + $out.Substring('C:\nix\'.Length)
+            if (-not ([System.IO.File]::Exists($onVolume) -or [System.IO.Directory]::Exists($onVolume))) { Write-Error "$out is not on the volume, as $onVolume"; exit 1 }
+          }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "out=$built"
+
+      # The folder and the volume's root, each read as itself, have the
+      # store's protected DACL, and they, the store and what is in it are
+      # owned by and changeable by no account but this user, SYSTEM and
+      # Administrators. Generic write and all rights count as well as the
+      # specific ones.
+      - name: Only this user, SYSTEM and Administrators can change the folder, the volume's root and the store
+        shell: pwsh
+        run: |
+          Add-Type -Path $env:ENTRY_PROBE
+          $folderDacl = [EntryProbe]::Read('C:\nix').GetSddlForm('Access')
+          $rootDacl = [EntryProbe]::Read($env:VOLUME).GetSddlForm('Access')
+          Write-Host "C:\nix itself: $folderDacl"
+          Write-Host "the volume's root: $rootDacl"
+          if ($folderDacl -cne $rootDacl) { Write-Error 'C:\nix and the volume mounted there have different DACLs'; exit 1 }
+          if ($rootDacl -notmatch '\AD:P') { Write-Error "the volume's root keeps entries it had: $rootDacl"; exit 1 }
+          $writes = [int][System.Security.AccessControl.FileSystemRights]'WriteData, AppendData, WriteExtendedAttributes, DeleteSubdirectoriesAndFiles, WriteAttributes, Delete, ChangePermissions, TakeOwnership'
+          $generic = 0x10000000 -bor 0x40000000
+          $allowed = @(
+            [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value,
+            'S-1-5-18',
+            'S-1-5-32-544'
+          )
+          foreach ($path in 'C:\nix', $env:VOLUME, 'C:\nix\store', $env:out) {
+            $descriptor = [EntryProbe]::Read($path)
+            $owner = $descriptor.Owner.Value
+            if ($allowed -notcontains $owner) { Write-Error "$path belongs to $owner"; exit 1 }
+            foreach ($ace in $descriptor.DiscretionaryAcl) {
+              if ($ace.AceQualifier -eq 'AccessAllowed' -and ($ace.AccessMask -band ($writes -bor $generic)) -and $allowed -notcontains $ace.SecurityIdentifier.Value) {
+                Write-Error "$path lets $($ace.SecurityIdentifier.Value) change it ($($ace.AccessMask))"; exit 1
+              }
+            }
+          }
+
+      # A run over the store it set up checks it again and changes nothing.
+      - name: Running it again keeps the store on the volume
+        run: |
+          & ([scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))) -StoreOnly
+          if (-not (Test-Path -LiteralPath $env:out)) { throw "$env:out went" }
+
+      # The folder the volume is mounted in letting another account change it,
+      # as a folder made at the drive's root does: the refusal says to make
+      # the folder again, which correcting the volume cannot do, and changes
+      # nothing.
+      - name: A folder another account can change is refused, naming the folder's own remedy
+        run: |
+          Add-Type -Path $env:ENTRY_PROBE
+          $kept = [EntryProbe]::Read('C:\nix').GetSddlForm('Access')
+          [EntryProbe]::SetDacl('C:\nix', $kept + '(A;;0x1301bf;;;AU)')
+          try {
+            $before = [EntryProbe]::Read('C:\nix').GetSddlForm('Owner, Access') + "`n" + [EntryProbe]::Read($env:VOLUME).GetSddlForm('Owner, Access')
+            $refusal = $null
+            try { & ([scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))) -StoreOnly } catch { $refusal = $_.Exception.Message }
+            if ($null -eq $refusal) { throw 'went ahead with a folder another account can change' }
+            Write-Host "refused: $refusal"
+            if ($refusal -notmatch '\AC:\\nix lets S-1-5-11 change it, so the store in C:\\nix cannot be trusted; unmount the volume from C:\\nix, move C:\\nix aside') { throw "refused for another reason: $refusal" }
+            $after = [EntryProbe]::Read('C:\nix').GetSddlForm('Owner, Access') + "`n" + [EntryProbe]::Read($env:VOLUME).GetSddlForm('Owner, Access')
+            if ($after -cne $before) { throw "the folder or the volume's root changed before refusing:`n$before`n$after" }
+          } finally {
+            [EntryProbe]::SetDacl('C:\nix', $kept)
+          }
+
+      # -RemoveStore takes the store off the volume and leaves the volume
+      # mounted at C:\nix.
+      - name: Uninstall the store too, leaving the volume mounted
+        run: |
+          & ([scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))) -Uninstall -RemoveStore
+          if (Test-Path -LiteralPath 'C:\nix\store') { throw 'C:\nix\store is still there' }
+          $mounted = (mountvol 'C:\nix\' /L | Out-String).Trim()
+          if ($mounted -ne $env:VOLUME) { throw "C:\nix is no longer where the volume is mounted: $mounted" }
+
+      # A junction carries the tag a mount point does, and leads to a
+      # directory's path, which is refused, changing nothing.
+      - name: A junction at C:\nix is refused
+        run: |
+          mountvol 'C:\nix\' /D
+          if ($LASTEXITCODE -ne 0) { throw "mountvol failed with $LASTEXITCODE" }
+          [System.IO.Directory]::Delete('C:\nix')
+          # A junction to a directory on the volume, named by the volume's
+          # own path: no volume's root, so refused as any junction is.
+          $sub = $env:VOLUME + 'sub'
+          [void][System.IO.Directory]::CreateDirectory($sub)
+          cmd /c mklink /J 'C:\nix' $sub
+          if ($LASTEXITCODE -ne 0) { throw "mklink failed with $LASTEXITCODE" }
+          $refusal = $null
+          try { & ([scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))) -StoreOnly } catch { $refusal = $_.Exception.Message }
+          if ($null -eq $refusal) { throw "went ahead with a junction at C:\nix to $sub" }
+          Write-Host "refused: $refusal"
+          if ($refusal -notlike '*C:\nix is not a directory of its own*') { throw "refused for another reason: $refusal" }
+          if (@(Get-ChildItem -LiteralPath $sub -Force).Count -ne 0) { throw 'something was made where the junction to the volume leads' }
+          (Get-Item -LiteralPath 'C:\nix' -Force).Delete()
+          $target = Join-Path $env:SystemDrive 'nix-elsewhere'
+          [void](New-Item -ItemType Directory -Path $target)
+          icacls $target /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+          [void](New-Item -ItemType Junction -Path 'C:\nix' -Target $target)
+          $refusal = $null
+          try { & ([scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))) -StoreOnly } catch { $refusal = $_.Exception.Message }
+          if ($null -eq $refusal) { throw 'went ahead with a junction at C:\nix' }
+          Write-Host "refused: $refusal"
+          if ($refusal -notlike '*C:\nix is not a directory of its own*') { throw "refused for another reason: $refusal" }
+          if (@(Get-ChildItem -LiteralPath $target -Force).Count -ne 0) { throw 'something was made where the junction leads' }
+          (Get-Item -LiteralPath 'C:\nix' -Force).Delete()
+
   # Windows on Arm, which runs the x64 release under emulation from Windows 11.
   # No runner has Windows 10 on Arm, so the steps that test it there answer
   # for the machine what the installer asks of it.
