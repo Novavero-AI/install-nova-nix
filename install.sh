@@ -2052,14 +2052,16 @@ EOF
 }
 
 # Whether root alone could make the file $1, which is not there: the nearest
-# directory that is, or the one above it where none is, is one that root alone
-# can change, as is each above it.
+# thing there is on the way to it, a dangling link included, is a directory, and
+# one that root alone can change, as is each above it. A link there that leads to
+# nothing is not passed over, since whoever can make what it names makes the
+# place the file would be in.
 conf_absent_alone() {
   absent_dir=${1%/*}
-  while [ -n "${absent_dir}" ] && ! view_is_dir "${absent_dir}"; do
+  while [ -n "${absent_dir}" ] && ! view_exists "${absent_dir}"; do
     absent_dir=${absent_dir%/*}
   done
-  root_alone_dir "${absent_dir:-/}"
+  view_is_dir "${absent_dir:-/}" && root_alone_dir "${absent_dir:-/}"
 }
 
 # Prints what the daemon reads from the file $1 as conf_stream does, or an error
@@ -2390,21 +2392,20 @@ check_nix_adopted() {
     if [ -n "$3" ]; then
       remedy="if it is not another tool's, remove the volume, then run this again"
     else
-      remedy="if another tool made it, leave it as it is; if an earlier run of this installer made it root's and stopped before it wrote its record, write the record with: sudo sh -c 'echo state=converting > $1/${daemon_record_name}', then run this again"
+      remedy="if another tool made it, leave it as it is; if an earlier run of this installer made it root's and stopped before it wrote its record, write the record with: sudo sh -c 'rm -rf $1/${daemon_record_name}; echo state=converting > $1/${daemon_record_name}', which replaces whatever is at that name, then run this again"
     fi
     die "${root_shown} belongs to uid ${root_uid} and holds more than an empty directory, and this installer has no record of it, so it is not taken over; leaving it in place; ${remedy}"
   fi
 }
 
-# Dies when something is where the record goes in directory $1 that root could
-# not replace by a file: a directory, or any other thing that is not a file or a
-# link, which write_daemon_record replaces. This is looked for before /nix is
-# given to root, since a record that cannot be written leaves a /nix that every
-# later run would refuse.
+# Dies when what is at the record's name in directory $1 is neither a file nor a
+# link, a directory for one. write_daemon_record would remove it as root, so it
+# is looked for before /nix is given to root, while the name is still this user's
+# to fill, and the refusal gives the command that removes it.
 check_record_path() {
   if { [ -e "$1/${daemon_record_name}" ] || [ -L "$1/${daemon_record_name}" ]; } \
     && [ ! -f "$1/${daemon_record_name}" ] && [ ! -L "$1/${daemon_record_name}" ]; then
-    die "$1/${daemon_record_name} is not a file, so the installer cannot record in it that it made $1 root's; remove it, then run this again"
+    die "$1/${daemon_record_name} is not a file, so the installer cannot record in it that it made $1 root's; remove it with: sudo rm -rf '$1/${daemon_record_name}', then run this again"
   fi
 }
 
@@ -2608,8 +2609,7 @@ clear_unowned_entries() {
 # root owns and that has no other name, which no one else could have written or
 # be changing through another.
 daemon_recorded_in() {
-  [ -f "$1/${daemon_record_name}" ] && [ ! -L "$1/${daemon_record_name}" ] \
-    && [ "$("${stat}" "${stat_flag}" %u "$1/${daemon_record_name}")" = "${root_uid}" ]
+  [ -n "$("${find}" "$1/${daemon_record_name}" -maxdepth 0 -type f -user "${root_uid}" -links 1 -print 2>/dev/null)" ]
 }
 
 daemon_recorded() { daemon_recorded_in "${nix_root}"; }
@@ -2625,12 +2625,12 @@ record_state_in() {
 record_state() { record_state_in "${nix_root}"; }
 
 # Records in /nix, which is root's by now, that this installer made it so and how
-# far it got, which is the state $1. A link or a file of this user's put at the
-# name while /nix was this user's is removed first, since root writes through a
-# link.
+# far it got, which is the state $1. Whatever is at the name that is not a record
+# root wrote, a link, a file of this user's, one with another name, or a
+# directory, is removed first, since root writes through a link.
 write_daemon_record() {
   if ! daemon_recorded; then
-    as_root "${rm}" -f "${daemon_record}" || die "could not replace ${daemon_record}"
+    as_root "${rm}" -rf "${daemon_record}" || die "could not replace ${daemon_record}"
   fi
   printf '%s\nstate=%s\n' "${daemon_record_note}" "$1" | as_root "${tee}" "${daemon_record}" >/dev/null \
     || die "could not write ${daemon_record}"

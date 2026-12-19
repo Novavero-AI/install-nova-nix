@@ -2123,7 +2123,8 @@ jobs:
           no_service
           expect_status /nix "$(id -un):$(id -gn) 755"
           [ -d "${daemon_record}" ] || fail "the directory was removed"
-          rmdir "${daemon_record}"
+          grep -qF "sudo rm -rf '${daemon_record}'" refusal || fail "the refusal does not say how to remove the directory"
+          sudo rm -rf "${daemon_record}"
           no_daemon_traces
 
       # What the daemon reads and runs as root is all in /nix, so an entry in it
@@ -2732,8 +2733,9 @@ jobs:
           refused 1 "${message}" --daemon --from "${RELEASE_DIR}"
           refused 1 "${message}" --uninstall --daemon
           refused 1 "${message}" --uninstall --daemon --remove-store
-          # The refusal says how to give the installer the /nix it left.
-          refused 1 "sudo sh -c 'echo state=converting > /nix/.nova-nix-daemon'" --daemon --from "${RELEASE_DIR}"
+          # The refusal says how to give the installer the /nix it left, and the
+          # command works whatever is at the record's name, a directory too.
+          refused 1 "sudo sh -c 'rm -rf /nix/.nova-nix-daemon; echo state=converting > /nix/.nova-nix-daemon'" --daemon --from "${RELEASE_DIR}"
           expect_status /nix "root:${root_group} 755"
           expect_status /nix/store "root:${root_group} 755"
           [ ! -e "${daemon_record}" ] || fail "${daemon_record} was written"
