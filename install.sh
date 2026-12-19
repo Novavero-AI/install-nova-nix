@@ -2669,8 +2669,9 @@ service_enabled() {
   esac
 }
 
-# Whether the service has been left stopped: it died too often to be started
-# again.
+# Whether the service has failed, as it has when it died too often to be started
+# again: systemd keeps such a unit loaded, and refuses further starts of it,
+# until its failed state is cleared.
 service_failed() {
   case ${os} in
     linux) "${systemctl}" is-failed --quiet "${daemon_unit_name}" ;;
@@ -2765,6 +2766,9 @@ stop_daemon() {
     if [ "${previous_ours}" = yes ]; then
       daemon_stopped=yes
     fi
+  fi
+  if [ "${previous_ours}" = yes ] && [ -f "${service_file}" ] && ! service_enabled; then
+    daemon_service_disabled=yes
   fi
   stop_service
   as_root "${rm}" -f "${socket}" || die "could not remove ${socket}"
@@ -2882,13 +2886,26 @@ enable_service() {
   esac
 }
 
-# Clears the failed state systemd keeps for a service that died too often, which
-# stops it from starting the service again and which stays in its list of failed
-# units once the definition is gone. Only a failed service has one to clear.
+# Disables the service, so that it does not start at boot, and leaves it running
+# if it is.
+disable_service() {
+  case ${os} in
+    linux) as_root "${systemctl}" disable "${daemon_unit_name}" ;;
+    macos) as_root "${launchctl}" disable "system/${daemon_label}" ;;
+  esac
+}
+
+# Clears what systemd holds against the service: the failed state of one that died
+# too often, which stays in its list of failed units once the definition is
+# gone, and the count of its starts, which refuses a start once enough have come
+# within a minute, whether or not the unit failed. Every start the installer
+# asks for follows this, since a daemon that is stopped and started a few times
+# in one run, as a rollback does, would otherwise be refused. It is for a unit
+# that systemd has loaded, as one is that was enabled just before a start: it
+# refuses a unit it has dropped, which it does with one that stopped without
+# failing.
 clear_service_failure() {
-  if service_failed; then
-    as_root "${systemctl}" reset-failed "${daemon_unit_name}"
-  fi
+  as_root "${systemctl}" reset-failed "${daemon_unit_name}"
 }
 
 # Starts the service now and at boot.
@@ -2945,6 +2962,7 @@ commit_program() {
   daemon_swapped=no
   daemon_stopped=no
   daemon_service_kept=no
+  daemon_service_disabled=no
   if [ "${daemon_aside}" = yes ]; then
     daemon_aside=no
     as_root "${rm}" -rf "${daemon_previous}" || warn "could not remove the previous install in ${daemon_previous}"
@@ -2962,8 +2980,8 @@ restore_service() {
 
 # Undoes the program's part of a run that ended before it was committed: what
 # was staged is removed, and the install in place and its service definition go
-# back to the previous ones, which are started if they were running. A first
-# install leaves no service behind.
+# back to the previous ones, which are started if they were running, and
+# disabled again if they were disabled. A first install leaves no service behind.
 roll_back_program() {
   discard_staged_program
   if [ "${daemon_swapped}" = yes ]; then
@@ -2994,6 +3012,10 @@ roll_back_program() {
     (start_service) || warn "could not start the previous daemon again"
     daemon_stopped=no
   fi
+  if [ "${daemon_service_disabled}" = yes ]; then
+    (disable_service) || warn "could not disable the previous service again"
+    daemon_service_disabled=no
+  fi
 }
 
 # Stops the service, so it does not run at boot, and removes its definition. A
@@ -3005,7 +3027,12 @@ remove_service() {
     linux)
       if [ -f "${service_file}" ]; then
         as_root "${systemctl}" disable --now "${daemon_unit_name}" || return 1
-        clear_service_failure || return 1
+        # systemd keeps a failed unit loaded, in its list of failed units, until
+        # it is cleared; one that stopped without failing is dropped and has
+        # nothing to clear. Either way the removal goes on.
+        if service_failed; then
+          clear_service_failure || warn "could not clear the failed state of ${daemon_unit_name}"
+        fi
       fi
       as_root "${rm}" -f "${service_file}" || return 1
       as_root "${systemctl}" daemon-reload || return 1
@@ -3651,6 +3678,8 @@ main() {
   daemon_swapped=no
   daemon_stopped=no
   daemon_service_kept=no
+  # Whether the previous service was disabled, which the rollback leaves it.
+  daemon_service_disabled=no
   # The copy of a root-owned file drop_line_as_root is rewriting.
   edit_tmp=
   # Whether the store is to be given to root, and whether any of what is is

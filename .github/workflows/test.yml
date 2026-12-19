@@ -1438,6 +1438,7 @@ jobs:
             case ${RUNNER_OS} in
               Linux)
                 if systemctl is-enabled --quiet "${unit}" 2> /dev/null; then fail "the service is enabled"; fi
+                [ ! -L "/etc/systemd/system/multi-user.target.wants/${unit}" ] || fail "multi-user.target still wants the service"
                 ;;
               macOS)
                 if sudo launchctl print "system/${label}" > /dev/null 2>&1; then fail "the LaunchDaemon is loaded"; fi
@@ -1603,6 +1604,14 @@ jobs:
               }
               ;;
           esac
+
+          # Whether the service starts at boot.
+          service_enabled() {
+            case ${RUNNER_OS} in
+              Linux) systemctl is-enabled --quiet "${unit}" ;;
+              macOS) ! sudo launchctl print-disabled system | grep -qF "\"${label}\" => disabled" ;;
+            esac
+          }
 
           # The service runs and starts at boot, and the daemon listens where
           # every user can reach it.
@@ -2112,6 +2121,10 @@ jobs:
           grep -qF 'the daemon answered and then stopped' "${RUNNER_TEMP}/planted.log" \
             || fail "the install did not see the daemon stop after it answered"
           [ ! -e "${ran}" ] || fail "the planted program ran: $(cat "${ran}")"
+          # The rollback removes a service systemd no longer has loaded.
+          if grep -qF -e 'Failed to reset failed state' -e 'could not remove the service' "${RUNNER_TEMP}/planted.log"; then
+            fail "the rollback could not remove the service"
+          fi
           left=$(sudo find /nix/var -maxdepth 1 -name 'nova-nix*' -print)
           [ -z "${left}" ] || fail "the planted program or its leftovers were put back or kept: ${left}"
           no_service
@@ -2324,7 +2337,9 @@ jobs:
           build_as_user "${share}/uid.nix" > /dev/null
 
       # A service someone disabled, left running, is enabled again after the
-      # install runs once more, and the daemon is not restarted for it.
+      # install runs once more, and the daemon is not restarted for it. A
+      # release whose daemon does not stay up, run over it, is rolled back and
+      # leaves the service as it was: disabled, and running.
       - name: A service that is disabled is enabled again
         run: |
           set -euo pipefail
@@ -2335,6 +2350,13 @@ jobs:
             macOS) sudo launchctl disable "system/${label}" ;;
           esac
           service_active || fail "disabling the service stopped it"
+          got_status=0
+          sh install.sh --daemon --from "${BROKEN_DIR}" 2> "${RUNNER_TEMP}/broken-disabled.log" || got_status=$?
+          cat "${RUNNER_TEMP}/broken-disabled.log"
+          [ "${got_status}" -eq 1 ] || fail "the install exited ${got_status}, not 1"
+          wait_for_new_daemon "${old}"
+          if service_enabled; then fail "the rollback left the service enabled"; fi
+          old=$(daemon_pid)
           sh install.sh --daemon --from "${RELEASE_DIR}"
           check_service
           [ "$(daemon_pid)" = "${old}" ] || fail "the daemon was started again"
@@ -2515,6 +2537,9 @@ jobs:
           grep -qF 'the daemon answered and then stopped' "${RUNNER_TEMP}/broken.log" \
             || fail "the install did not see the daemon stop after it answered"
           grep -qF 'says why' "${RUNNER_TEMP}/broken.log" || fail "the install did not say where to look"
+          if grep -qF -e 'Failed to reset failed state' -e 'could not remove the service' "${RUNNER_TEMP}/broken.log"; then
+            fail "the rollback could not remove the service"
+          fi
           [ ! -e "${daemon_root}" ] || fail "the program was left"
           no_service
           [ -z "$(sudo find /nix/var -maxdepth 1 -name 'nova-nix.*' -print)" ] || fail "the install left a directory beside the program"
