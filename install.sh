@@ -2532,17 +2532,21 @@ check_tree_taken() {
 }
 
 # Dies unless the store is the daemon's alone now: everything in it, the builds
-# under its state directory included, root's or a build user's with the group of
-# root or of the build users, closed to everyone else, setting no user or group
-# id, and free of ACL entries. A build that a daemon was running meanwhile left
-# its directories open, and a run again takes them.
+# under its state directory included, root's or a build user's, and, outside the
+# builds, not writable by everyone, setting no user or group id, and free of ACL
+# entries. A build's own directories are left at who owns them, as
+# first_store_offender leaves them: a build that ended badly leaves them, and the
+# sandbox's /tmp in one is open to everyone and is a build user's. The group of
+# an entry and a directory's set-id bits are not looked at.
 check_store_taken() {
   found=$(as_root "${find}" "${store}" -mindepth 1 \
-    \( \( ! -user "${root_uid}" ! \( -uid +"${uid_above}" -uid -"${uid_below}" \) \) \
-    -o \( ! -group 0 ! -group "${build_gid}" \) \
-    -o \( ! -type l \( -perm -0002 -o -perm -4000 -o -perm -2000 \) \) \) -print -quit) \
+    \( ! -user "${root_uid}" ! \( -uid +"${uid_above}" -uid -"${uid_below}" \) \) -print -quit) \
     || die "cannot read all of ${store}"
-  [ -z "${found}" ] || die "${found} is not root's or a build user's, or has another group, or everyone can change it or it sets a user or group id, since it changed while ${store} was given to root; run this again"
+  [ -z "${found}" ] || die "${found} is not root's or a build user's, since it changed while ${store} was given to root; run this again"
+  found=$(as_root "${find}" "${store}" -path "${store}/.nova-nix/builds/*" -prune -o \
+    \( \( ! -type l -perm -0002 \) -o \( ! -type d \( -perm -4000 -o -perm -2000 \) \) \) -print -quit) \
+    || die "cannot read all of ${store}"
+  [ -z "${found}" ] || die "${found} can be changed by everyone or sets a user or group id, since it changed while ${store} was given to root, or it has more than one name and so was not closed; close it or remove it, then run this again"
   found=$(first_acl "${store}" tree)
   [ -z "${found}" ] || die "${found} was given an ACL entry while ${store} was given to root; run this again"
 }
