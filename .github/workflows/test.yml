@@ -3075,6 +3075,58 @@ jobs:
           $got = & (Join-Path $env:LOCALAPPDATA 'Programs\nova-nix\bin\nova-nix.exe') --version
           if ($got -cne "nova-nix $env:RELEASE") { throw "the install became $got" }
 
+      # Another program holding the installed nova-nix.exe open without
+      # letting it be deleted, as a virus scanner holds a program it has just
+      # seen run, stops Windows renaming the install's folder or deleting the
+      # file, both of which an install over it does. The install runs in the
+      # background and waits, saying so, and the program lets go only once it
+      # has: the install then finishes, warning of nothing and leaving nothing
+      # behind.
+      - name: An install held open by another program is waited for, then replaced
+        run: |
+          $programs = Join-Path $env:LOCALAPPDATA 'Programs'
+          $exe = Join-Path $programs 'nova-nix\bin\nova-nix.exe'
+          $source = Get-Content -Raw -LiteralPath install.ps1
+          # What the install has said, warned and written as errors so far,
+          # and why it ended, for a failure to show.
+          function Get-InstallReport($Job) {
+            $child = $Job.ChildJobs[0]
+            $lines = @($child.Information | ForEach-Object { "install: $($_.MessageData)" }) +
+              @($child.Warning | ForEach-Object { "warning: $_" }) +
+              @($child.Error | ForEach-Object { "error: $_" })
+            if ($null -ne $child.JobStateInfo.Reason) { $lines += "reason: $($child.JobStateInfo.Reason)" }
+            return $lines -join "`n"
+          }
+          # The install's first wait is for the move of the held install's
+          # folder aside, which it makes before anything else it may retry.
+          $moveWait = "$([System.Management.Automation.WildcardPattern]::Escape($programs))\nova-nix could not be moved to *; trying again for a few seconds, in case another program has it open"
+          $held = [System.IO.File]::Open($exe, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+          try {
+            $job = Start-Job -ScriptBlock { param($text, $from) & ([scriptblock]::Create($text)) -From $from } -ArgumentList $source, $env:RELEASE_DIR
+            $deadline = (Get-Date).AddMinutes(5)
+            while ($true) {
+              $waiting = @($job.ChildJobs[0].Information | Where-Object { "$($_.MessageData)" -like $moveWait })
+              if ($waiting.Count -ne 0) { break }
+              if ($job.State -ne 'NotStarted' -and $job.State -ne 'Running') { throw "the install ended ($($job.State)) without waiting for $exe`n$(Get-InstallReport $job)" }
+              if ((Get-Date) -gt $deadline) { throw "the install neither waited for $exe nor ended`n$(Get-InstallReport $job)" }
+              Start-Sleep -Milliseconds 100
+            }
+            Write-Host "waited: $($waiting[0].MessageData)"
+          } finally {
+            $held.Close()
+          }
+          if ($null -eq (Wait-Job -Job $job -Timeout 300)) { throw "the install did not end once let go`n$(Get-InstallReport $job)" }
+          $child = $job.ChildJobs[0]
+          $child.Information | ForEach-Object { Write-Host "install: $($_.MessageData)" }
+          if ($job.State -ne 'Completed') { throw "the install ended $($job.State)`n$(Get-InstallReport $job)" }
+          if ($child.Error.Count -ne 0) { throw "the install wrote errors: $($child.Error -join ' | ')" }
+          if ($child.Warning.Count -ne 0) { throw "the install warned: $($child.Warning -join ' | ')" }
+          Remove-Job -Job $job
+          $left = @(Get-ChildItem -LiteralPath $programs -Force | Where-Object { $_.Name -like '.nova-nix-*' -or $_.Name -like 'nova-nix.previous-*' })
+          if ($left.Count -ne 0) { throw "the install left $($left.Name -join ', ')" }
+          $got = & $exe --version
+          if ($got -cne "nova-nix $env:RELEASE") { throw "the install became $got" }
+
       # The scratch folder an install unpacks in is removed on the way out,
       # which Windows can refuse.  The refusal that stopped the install is
       # still what is reported, with a warning that names the folder left

@@ -94,6 +94,20 @@ $NovaNixBuildersCreate = 0x1000A6
 $NovaNixPassingDown = [int][System.Security.AccessControl.AceFlags]'ObjectInherit, ContainerInherit, InheritOnly'
 $FileAttributeDirectory = 0x10
 $FileAttributeReparsePoint = 0x400
+# Windows refuses to delete or rename a file that another program has open
+# without letting it be deleted, and to rename a folder that holds one. A
+# virus scanner can hold a program so for a moment after it is written or
+# run, and the installer runs the release's nova-nix just before it moves the
+# unpacked archive into place. The refusal is a sharing violation
+# (ERROR_SHARING_VIOLATION) or access denied (ERROR_ACCESS_DENIED). A file
+# another program holds while letting it be deleted keeps its name until it
+# is closed where Windows does not delete it at once, as on a FAT volume, so
+# its folder cannot be removed meanwhile (ERROR_DIR_NOT_EMPTY). Each passes
+# once the other program lets go, so a removal or a move refused any of these
+# ways is tried again after each of these waits, in milliseconds, about ten
+# seconds in all.
+$NovaNixLockErrors = @(32, 5, 145)
+$NovaNixLockWaitsMs = @(100, 200, 400, 800, 1600, 3200, 3200)
 # The machine type of an Arm processor, IMAGE_FILE_MACHINE_ARM64, and the first
 # build of Windows 11.
 $MachineArm64 = 0xAA64
@@ -287,6 +301,7 @@ function Get-ReportedVersion([string]$Executable, [string]$Expected) {
 # place of an entry redirects.
 $NovaNixEntrySource = @'
 using System;
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 
@@ -327,6 +342,9 @@ namespace NovaNix
         private const int MaxComputerName = 15;
         private const int MaxSidSize = 68;
         private const string LongPathPrefix = @"\\?\";
+        private const string LongSharePrefix = @"\\?\UNC\";
+        private const string DevicePathPrefix = @"\\.\";
+        private const string SharePathPrefix = @"\\";
 
         [StructLayout(LayoutKind.Sequential)]
         private struct FileTime
@@ -381,6 +399,9 @@ namespace NovaNix
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool SetFileInformationByHandle(SafeFileHandle handle, int type, ref BasicInformation information, uint size);
 
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool MoveFileExW(string existing, string destination, uint flags);
+
         [DllImport("advapi32.dll")]
         private static extern uint GetSecurityDescriptorLength(IntPtr descriptor);
 
@@ -393,10 +414,30 @@ namespace NovaNix
         [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern bool LookupAccountNameW(string system, string account, byte[] sid, ref uint sidSize, char[] domain, ref uint domainSize, out int use);
 
+        // A full path in its extended-length form, which no length limit
+        // applies to: a share's \\server\share\... becomes
+        // \\?\UNC\server\share\..., and a device path's \\.\ prefix becomes
+        // \\?\, the full path given being already normalized.
+        private static string LongPath(string path)
+        {
+            if (path.StartsWith(LongPathPrefix, StringComparison.Ordinal))
+            {
+                return path;
+            }
+            if (path.StartsWith(DevicePathPrefix, StringComparison.Ordinal))
+            {
+                return LongPathPrefix + path.Substring(DevicePathPrefix.Length);
+            }
+            if (path.StartsWith(SharePathPrefix, StringComparison.Ordinal))
+            {
+                return LongSharePrefix + path.Substring(SharePathPrefix.Length);
+            }
+            return LongPathPrefix + path;
+        }
+
         private static SafeFileHandle Open(string path, uint access, out int error)
         {
-            string name = path.StartsWith(LongPathPrefix, StringComparison.Ordinal) ? path : LongPathPrefix + path;
-            SafeFileHandle handle = CreateFileW(name, access, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint | BackupSemantics, IntPtr.Zero);
+            SafeFileHandle handle = CreateFileW(LongPath(path), access, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint | BackupSemantics, IntPtr.Zero);
             error = handle.IsInvalid ? Marshal.GetLastWin32Error() : 0;
             return handle;
         }
@@ -476,6 +517,25 @@ namespace NovaNix
             }
         }
 
+        // A refusal from Windows as a Win32Exception, which keeps its error
+        // code for a caller to tell a refusal that passes from one that does
+        // not, and names the code at the end of the message.
+        private static Win32Exception Refusal(int error, string failure)
+        {
+            return new Win32Exception(error, failure + " (Windows error " + error + ")");
+        }
+
+        // Renames the entry at path to destination, which must not be there.
+        // With no flags Windows neither copies the entry nor replaces what is
+        // at destination, so the entry is moved whole or not at all.
+        public static void Move(string path, string destination)
+        {
+            if (!MoveFileExW(LongPath(path), LongPath(destination), 0))
+            {
+                throw Refusal(Marshal.GetLastWin32Error(), path + " could not be moved to " + destination);
+            }
+        }
+
         // Deletes the entry at path itself, a link and never what it leads
         // to, through a handle that does not follow it. A read-only entry is
         // deleted as it is; where Windows cannot do that in one step, which
@@ -483,17 +543,22 @@ namespace NovaNix
         // through the same handle first, its other bits kept as they are.
         public static void Remove(string path)
         {
-            using (SafeFileHandle handle = OpenOrThrow(path, Delete | ReadAttributes | WriteAttributesAccess, path + " could not be removed: it cannot be opened"))
+            int error;
+            using (SafeFileHandle handle = Open(path, Delete | ReadAttributes | WriteAttributesAccess, out error))
             {
+                if (handle.IsInvalid)
+                {
+                    throw Refusal(error, path + " could not be removed: it cannot be opened");
+                }
                 uint flags = DispositionDelete | DispositionPosixSemantics | DispositionIgnoreReadOnly;
                 if (SetFileInformationByHandle(handle, FileDispositionInfoEx, ref flags, sizeof(uint)))
                 {
                     return;
                 }
-                int error = Marshal.GetLastWin32Error();
+                error = Marshal.GetLastWin32Error();
                 if (error != InvalidParameter && error != InvalidFunction && error != NotSupported)
                 {
-                    throw new InvalidOperationException(path + " could not be removed (Windows error " + error + ")");
+                    throw Refusal(error, path + " could not be removed");
                 }
                 uint attributes = AttributesOf(handle, path);
                 if ((attributes & ReadOnlyAttribute) != 0)
@@ -503,13 +568,13 @@ namespace NovaNix
                     basic.Attributes = kept == 0 ? NormalAttribute : kept;
                     if (!SetFileInformationByHandle(handle, FileBasicInfo, ref basic, (uint)Marshal.SizeOf(typeof(BasicInformation))))
                     {
-                        throw new InvalidOperationException(path + " could not be made writable to remove it (Windows error " + Marshal.GetLastWin32Error() + ")");
+                        throw Refusal(Marshal.GetLastWin32Error(), path + " could not be made writable to remove it");
                     }
                 }
                 byte delete = 1;
                 if (!SetFileInformationByHandle(handle, FileDispositionInfo, ref delete, 1))
                 {
-                    throw new InvalidOperationException(path + " could not be removed (Windows error " + Marshal.GetLastWin32Error() + ")");
+                    throw Refusal(Marshal.GetLastWin32Error(), path + " could not be removed");
                 }
             }
         }
@@ -587,6 +652,34 @@ function Get-EntryAttribute([string]$Path) {
     return [NovaNix.Entry]::Attributes($Path)
 }
 
+# Runs an action that removes or moves an entry through NovaNix.Entry, and
+# while Windows refuses it with one of $NovaNixLockErrors, as it does while
+# another program holds the entry for a moment, runs it again after each of
+# $NovaNixLockWaitsMs, saying so the first time. The last refusal, or any
+# other failure at once, is reported as the action's own.
+function Invoke-PastLock([scriptblock]$Action) {
+    $told = $false
+    foreach ($wait in $NovaNixLockWaitsMs) {
+        try {
+            & $Action
+            return
+        } catch [System.ComponentModel.Win32Exception] {
+            # It arrives wrapped in a method invocation error, whose own
+            # message names the call and not the cause.
+            $cause = if ($null -ne $_.Exception.InnerException) { $_.Exception.InnerException } else { $_.Exception }
+            if ($NovaNixLockErrors -notcontains $cause.NativeErrorCode) {
+                throw
+            }
+            if (-not $told) {
+                Write-Step "$($cause.Message); trying again for a few seconds, in case another program has it open"
+                $told = $true
+            }
+        }
+        Start-Sleep -Milliseconds $wait
+    }
+    & $Action
+}
+
 # Deletes a file or a directory tree. Whether each entry is a directory to
 # go into is read from the entry itself, through a handle that does not
 # follow a link, just before its contents are listed, and each entry is
@@ -631,7 +724,7 @@ function Remove-Tree {
             & $OnEmptied
         }
     }
-    [NovaNix.Entry]::Remove($Path)
+    Invoke-PastLock { [NovaNix.Entry]::Remove($Path) }
 }
 
 # The entries of a folder in the order they are removed: those that hold none of
@@ -776,27 +869,35 @@ function Move-OutOfInstall {
 # Moves the unpacked archive into place. The previous install is moved to a
 # folder of its own beside it, outside the scratch folder, so that a failed
 # or interrupted move leaves it to be put back rather than deleted with the
-# scratch folder.
+# scratch folder. Each move is one rename, which takes a folder whole or
+# leaves it where it was: Move-Item in Windows PowerShell can move a folder
+# file by file, and a move stopped partway would leave part of an install in
+# each place.
 function Move-Install([string]$Staged) {
+    Import-EntryNative
     $previous = $null
     if (Test-Path -LiteralPath $NovaNixRoot) {
         $previous = "$NovaNixRoot.previous-" + [guid]::NewGuid().ToString('N')
-        Move-Item -LiteralPath $NovaNixRoot -Destination $previous
+        Invoke-PastLock { [NovaNix.Entry]::Move($NovaNixRoot, $previous) }
     }
+    $moved = $false
     try {
-        Move-Item -LiteralPath $Staged -Destination $NovaNixRoot
+        Invoke-PastLock { [NovaNix.Entry]::Move($Staged, $NovaNixRoot) }
+        $moved = $true
     } finally {
         if ($null -ne $previous) {
-            Restore-PreviousInstall $previous
+            Restore-PreviousInstall $previous $moved
         }
     }
 }
 
-# Removes the previous install once the new one is in its place, or puts it
-# back, naming where it is if that fails too. The error that stopped the
-# move is the one reported.
-function Restore-PreviousInstall([string]$Previous) {
-    if (Test-Path -LiteralPath $NovaNixRoot) {
+# Removes the previous install once the new one has been moved into its
+# place, or else puts it back, naming where it is if that fails too. Whether
+# the move succeeded is what decides, not whether something is at the
+# install's path, which another program could have made meanwhile. The error
+# that stopped the move is the one reported.
+function Restore-PreviousInstall([string]$Previous, [bool]$Moved) {
+    if ($Moved) {
         try {
             Remove-Tree -Path $Previous
         } catch {
@@ -805,7 +906,7 @@ function Restore-PreviousInstall([string]$Previous) {
         return
     }
     try {
-        Move-Item -LiteralPath $Previous -Destination $NovaNixRoot
+        Invoke-PastLock { [NovaNix.Entry]::Move($Previous, $NovaNixRoot) }
         Write-Step "Put the previous install back in $NovaNixRoot"
     } catch {
         Write-Warning "the previous install is in $Previous; move it back to $NovaNixRoot"
