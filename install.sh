@@ -2218,10 +2218,28 @@ note_acl_scan() {
 
 # Dies when directory $1, which is root's, is not this installer's to take over,
 # as nix_is_ours says, unless this user is root, whose own directory it is. $2 and
-# $3 are those of nix_is_ours, and root_shown names the directory.
+# $3 are those of nix_is_ours, and root_shown names the directory. The message
+# says what to do about each way a directory can come to be root's.
 check_nix_adopted() {
   if [ "$(id -u)" != "${root_uid}" ] && ! nix_is_ours "$1" "$2" "$3"; then
-    die "${root_shown} belongs to uid ${root_uid} and holds more than an empty directory, and this installer has no record of it, so it is not taken over; leaving it in place"
+    if [ -n "$3" ]; then
+      remedy="if it is not another tool's, remove the volume, then run this again"
+    else
+      remedy="if another tool made it, leave it as it is; if an earlier run of this installer made it root's and stopped before it wrote its record, write the record with: sudo sh -c 'echo state=converting > $1/${daemon_record_name}', then run this again"
+    fi
+    die "${root_shown} belongs to uid ${root_uid} and holds more than an empty directory, and this installer has no record of it, so it is not taken over; leaving it in place; ${remedy}"
+  fi
+}
+
+# Dies when something is where the record goes in directory $1 that root could
+# not replace by a file: a directory, or any other thing that is not a file or a
+# link, which write_daemon_record replaces. This is looked for before /nix is
+# given to root, since a record that cannot be written leaves a /nix that every
+# later run would refuse.
+check_record_path() {
+  if { [ -e "$1/${daemon_record_name}" ] || [ -L "$1/${daemon_record_name}" ]; } \
+    && [ ! -f "$1/${daemon_record_name}" ] && [ ! -L "$1/${daemon_record_name}" ]; then
+    die "$1/${daemon_record_name} is not a file, so the installer cannot record in it that it made $1 root's; remove it, then run this again"
   fi
 }
 
@@ -2236,6 +2254,7 @@ check_daemon_store() {
   user_owned=no
   name_store "$1" "${3:-}"
   [ -d "$1" ] || die "${root_shown} is not a directory; leaving it in place"
+  check_record_path "$1"
   owner=$(owner_of "$1") || die "cannot read the owner of ${root_shown}, so whose store it holds cannot be told; leaving it in place"
   recorded_state=$(record_state_in "$1")
   if [ "${owner}" != "${root_uid}" ]; then
@@ -2481,6 +2500,7 @@ freeze_nix() {
   if [ ! -e "${nix_root}" ]; then
     return 0
   fi
+  check_record_path "${nix_root}"
   freeze_dir "${nix_root}"
   if [ -z "$(record_state)" ]; then
     write_daemon_record "$1"
@@ -3500,6 +3520,7 @@ remove_daemon_state() {
 check_nix_without_store() {
   user_owned=no
   name_store "${nix_root}" ""
+  check_record_path "${nix_root}"
   owner=$(owner_of "${nix_root}") || die "cannot read the owner of ${nix_root}; leaving it in place"
   case ${owner} in
     "${root_uid}") check_nix_adopted "${nix_root}" "" "" ;;

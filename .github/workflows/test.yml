@@ -2071,6 +2071,21 @@ jobs:
           sudo rm -r /nix/var
           sudo groupdel nixbld
 
+      # The record cannot be written over a directory, and a /nix given to root
+      # first would then be refused by every later run, so the install refuses
+      # before it changes anything.
+      - name: A directory where the record goes is refused before anything changes
+        run: |
+          set -euo pipefail
+          . "${RUNNER_TEMP}/daemon.sh"
+          mkdir "${daemon_record}"
+          refused 1 "${daemon_record} is not a file, so the installer cannot record" --daemon --from "${RELEASE_DIR}"
+          no_service
+          expect_status /nix "$(id -un):$(id -gn) 755"
+          [ -d "${daemon_record}" ] || fail "the directory was removed"
+          rmdir "${daemon_record}"
+          no_daemon_traces
+
       # An ACL entry that gives another account write access shows as a group
       # write bit, so /nix is not the runner's alone and is refused, with
       # nothing changed.
@@ -2550,6 +2565,8 @@ jobs:
           refused 1 "${message}" --daemon --from "${RELEASE_DIR}"
           refused 1 "${message}" --uninstall --daemon
           refused 1 "${message}" --uninstall --daemon --remove-store
+          # The refusal says how to give the installer the /nix it left.
+          refused 1 "sudo sh -c 'echo state=converting > /nix/.nova-nix-daemon'" --daemon --from "${RELEASE_DIR}"
           expect_status /nix "root:${root_group} 755"
           expect_status /nix/store "root:${root_group} 755"
           [ ! -e "${daemon_record}" ] || fail "${daemon_record} was written"
