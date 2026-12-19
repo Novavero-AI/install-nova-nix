@@ -18,11 +18,14 @@ on:
 permissions:
   contents: read
 
-# The package set the Windows builds take GNU Hello from: nova-pkgs' main,
-# downloaded through nova-nix's search path, so nothing is checked out for
-# it.
+# The package set the Windows builds take GNU Hello from: the archive of
+# nova-pkgs' nova-pkgs-unstable branch, which nova-nix's own <nova-pkgs>
+# entry names on Windows, downloaded through the search path so nothing is
+# checked out for it.  nova-pkgs moves the branch only to a commit whose
+# toolchain and Hello the public cache serves; main can name a toolchain the
+# cache will not hold until the seed ladder has built it, hours later.
 env:
-  NOVA_PKGS: https://github.com/Novavero-AI/nova-pkgs/archive/main.tar.gz
+  NOVA_PKGS: https://github.com/Novavero-AI/nova-pkgs/archive/nova-pkgs-unstable.tar.gz
 
 jobs:
   # The version input is free text, and the action splices it into its
@@ -140,11 +143,10 @@ jobs:
   # most of what someone installs this to do.  The archive carries share/ so
   # <nix/*> resolves, and this job is the one that proves a downloaded
   # release builds a package from nova-pkgs with nothing checked out.  The
-  # toolchain substitutes from the public cache: nova-pkgs publishes Hello's
-  # closure from pushes to its main and checks it from a fresh store.  Not
-  # asserted here: nova-nix builds whatever the cache lacks, so a gap costs
-  # this job time rather than failing it, and nova-pkgs' CI is where it
-  # turns red.
+  # toolchain substitutes from the public cache, which serves Hello's
+  # closure at the commit NOVA_PKGS names.  Not asserted here: nova-nix
+  # builds whatever the cache lacks, so a gap costs this job time rather
+  # than failing it, and nova-pkgs' CI is where it turns red.
   build:
     name: Build a package with it
     needs: version
