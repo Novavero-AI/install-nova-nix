@@ -12,8 +12,8 @@ nova-nix for the current user only.
   password when a step needs root.
 - nova-nix 0.15.0.0 or newer. An older `--version` is refused.
 - `curl`, in `/usr/bin` or `/bin`, unless you give the release's folder with
-  `--from`: root downloads the release itself, so that what it unpacks is not a
-  file one of your processes could have replaced.
+  `--from`: root downloads the release itself, into a directory only root can
+  enter, and checks the archive there.
 - Linux: systemd, SELinux not enforcing, and the shadow tools (`groupadd`,
   `useradd`, `usermod`, `userdel` and `groupdel`) and `getent`. The daemon runs
   as a systemd service, and the installer writes no SELinux policy for it.
@@ -49,8 +49,8 @@ $ nova-nix eval --expr '1 + 2'
 
 - **The program**, in `/nix/var/nova-nix`, which only root can change. Root
   fetches the release and its `SHA256SUMS` into a directory only root can enter,
-  or copies them from `--from`, and checks the archive there before it unpacks
-  it.
+  or copies them from the folder `--from` names, which it trusts, and checks the
+  archive there before it unpacks it.
 - **The build users**: the group `nixbld` and the users in it, 32 of them, each
   also a member of the group. On Linux they are `nixbld1` to `nixbld32`,
   uids 30001 to 30032, in gid 30000, with their passwords locked. On macOS they

@@ -369,14 +369,12 @@ sha256_of() {
   printf '%s\n' "${sum%% *}" | tr 'A-F' 'a-f'
 }
 
-# Prints the checksum that the SHA256SUMS file $1 lists for the archive, in
-# lower case, or dies when it lists none or more than one. The name is compared
-# as a string, since it is full of dots a pattern would let match anything. The
-# file is read as root once root access is checked, so it can be one only root
-# can read.
+# Prints the checksum that the listing $1, the text of a SHA256SUMS file, lists
+# for the archive, in lower case, or dies when it lists none or more than one.
+# The name is compared as a string, since it is full of dots a pattern would let
+# match anything.
 checksum_listed() {
-  listing=$(root_view "${cat}" "$1") || die "could not read $1"
-  listed=$(printf '%s\n' "${listing}" \
+  listed=$(printf '%s\n' "$1" \
     | awk -v name="${archive}" '{ file = $2; sub(/^\*/, "", file); if (file == name) print $1 }' \
     | tr 'A-F' 'a-f') || die "could not read SHA256SUMS"
   case ${listed} in
@@ -386,9 +384,12 @@ checksum_listed() {
   printf '%s\n' "${listed}"
 }
 
-# Checks the archive against the one line of SHA256SUMS that names it.
+# Checks the archive against the one line of SHA256SUMS that names it. Both are
+# this user's files, read as this user; stage_program checks the copies root
+# holds.
 verify() {
-  expected=$(checksum_listed "${scratch}/SHA256SUMS") || exit 1
+  listing=$("${cat}" "${scratch}/SHA256SUMS") || die "could not read ${scratch}/SHA256SUMS"
+  expected=$(checksum_listed "${listing}") || exit 1
   actual=$(sha256_of "${scratch}/${archive}") || exit 1
   if [ "${actual}" != "${expected}" ]; then
     die "${archive} does not match its checksum in SHA256SUMS (expected ${expected}, got ${actual}); refusing to install it"
@@ -2912,28 +2913,33 @@ root_sha256() {
   printf '%s\n' "${sum%% *}" | tr 'A-F' 'a-f'
 }
 
-# Runs curl as root to save the URL $2 in the file $1. Root's environment
-# holds no proxy settings, so the ones curl reads are passed on by name.
+# Runs curl as root to save the URL $2 in the file $1. -q comes first so that
+# curl reads no .curlrc, and root's HOME is passed so that nothing else it reads
+# from the home directory is this user's: sudo on macOS keeps the caller's HOME.
+# Root's environment holds no proxy settings, so the ones curl reads are passed
+# on by name.
 root_download() {
   download_file=$1
   download_url=$2
-  set -- "${env}"
+  root_home=~root
+  set -- "${env}" "HOME=${root_home}"
   for proxy_variable in https_proxy HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY; do
     eval "proxy_value=\${${proxy_variable}:-}"
     if [ -n "${proxy_value}" ]; then
       set -- "$@" "${proxy_variable}=${proxy_value}"
     fi
   done
-  as_root "$@" "${root_curl}" --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+  as_root "$@" "${root_curl}" -q --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
     --retry "${download_retries}" --output "${download_file}" "${download_url}" \
     || die "downloading ${download_url} as root failed"
 }
 
 # Puts the archive and its SHA256SUMS in the staging directory, which only root
-# can enter: root copies them from the folder --from names, or downloads them,
-# so that the checksum the archive is checked against is not one that code
-# running as this user could have swapped with the archive, as it could in the
-# directory they were first fetched into.
+# can enter: root downloads them, or copies them from the folder --from names,
+# which is trusted as the user's own choice: what it holds is installed when it
+# agrees with itself. The checksum the archive is then checked against is the
+# staged copy's, not one that code running as this user could swap with the
+# archive after the check in the directory they were first fetched into.
 fetch_staged_release() {
   if [ -n "${from}" ]; then
     as_root "${tee}" "${staged_archive}" <"${from}/${archive}" >/dev/null \
@@ -2960,7 +2966,8 @@ stage_program() {
   staged_archive=${daemon_stage}/.${archive}
   staged_sums=${daemon_stage}/.SHA256SUMS
   fetch_staged_release
-  staged_expected=$(checksum_listed "${staged_sums}") || exit 1
+  staged_listing=$(as_root "${cat}" "${staged_sums}") || die "could not read ${staged_sums}"
+  staged_expected=$(checksum_listed "${staged_listing}") || exit 1
   copied=$(root_sha256 "${staged_archive}") || exit 1
   if [ "${copied}" != "${staged_expected}" ]; then
     die "${archive} in ${daemon_stage} does not match its checksum in SHA256SUMS (expected ${staged_expected}, got ${copied}); refusing to install it"
