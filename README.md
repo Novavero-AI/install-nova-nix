@@ -166,12 +166,19 @@ and attach it again once you have.
 
 ### For every user
 
-On Linux and macOS, the daemon flag installs nova-nix for every user of the
-machine and starts nova-nix's daemon, which builds for them and serves them
-the store:
+The daemon flag installs nova-nix for every user of the machine and starts
+nova-nix's daemon, which builds for them and serves them the store. On Linux and
+macOS:
 
 ```sh
 curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.sh | sh -s -- --daemon
+```
+
+On Windows, from an elevated PowerShell, where the daemon is nova-nix's Windows
+service:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1))) -Daemon
 ```
 
 [Install nova-nix for every user](https://github.com/Novavero-AI/install-nova-nix/blob/main/docs/guides/multi-user.md)
@@ -191,7 +198,7 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero
 
 | `install.sh` | `install.ps1` | Does |
 | --- | --- | --- |
-| `--daemon` | Not on Windows | Installs nova-nix for every user of the machine: makes the build users, gives the store to nova-nix's daemon, and starts the daemon now and at boot. With uninstall, removes that install. Not with the store-only flag. |
+| `--daemon` | `-Daemon` | Installs nova-nix for every user of the machine: makes the build users, on Windows build accounts, gives the store to nova-nix's daemon, on Windows its service, and starts it now and at boot. With uninstall, removes that install. Not with the store-only flag. |
 | `--version VERSION` | `-Version VERSION` | Installs this release rather than the latest. |
 | `--from DIR` | `-From DIR` | Installs the archive in `DIR`, checked against `DIR`'s `SHA256SUMS`, rather than downloading it. |
 | `--store-only` | `-StoreOnly` | Sets up the store and installs nothing. |
@@ -243,16 +250,27 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero
 The store goes to the user who runs it, or is removed with the remove-store
 flag.
 
+On Windows, from an elevated PowerShell:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1))) -Daemon -Uninstall
+```
+
+An install for every user is listed in Installed apps as `nova-nix (all users)`,
+whose Uninstall asks Windows for administrator rights and removes the same.
+
 A `result` link that a build left in a folder leads into the store. On Windows
 remove it with `cmd /c rmdir result`: Windows PowerShell's `Remove-Item` offers
 to delete what the link leads to. Elsewhere, `rm result` removes the link
 alone.
 
 The store is removed only once the check above finds it yours, and never
-through a link. On macOS only the volume the installer's own records name is
-deleted, never one with the same name it has no record of. A profile is removed
-only where its links lead into this store, since upstream Nix keeps profiles in
-the same places; any other link is left, and named.
+through a link. With the daemon flag on Windows, the check runs once nova-nix
+has handed the store back, since until then the service owns it. On macOS only
+the volume the installer's own records name is deleted, never one with the same
+name it has no record of. A profile is removed only where its links lead into
+this store, since upstream Nix keeps profiles in the same places; any other link
+is left, and named.
 
 `uninstall.ps1` is a copy of the installer that made the install, so it needs
 no download, and Windows PowerShell runs it with its execution policy bypassed
@@ -298,8 +316,9 @@ The archive unpacks to a single directory holding `bin/`, `share/`, on Linux
 `libexec/`, and nova-nix's LICENSE, NOTICE and README.md. Only `bin/` goes on
 `PATH`. On Windows the installer adds `uninstall.ps1` to that directory.
 
-- `bin/`: the `nova-nix` executable and, on Linux and macOS, `nova-nix-sandbox`,
-  the sandbox's helper, which nova-nix finds beside itself. The Windows build
+- `bin/`: the `nova-nix` executable and `nova-nix-sandbox`, the sandbox's helper,
+  which nova-nix finds beside itself. The Windows archive of a release older
+  than the one `-Daemon` needs holds the executable alone. The Windows build
   needs only the Windows system DLLs. The Linux build loads glibc 2.38 or newer,
   zlib and GMP dynamically, and the macOS build, which needs macOS 26 or newer,
   loads only libraries macOS ships, from `/usr/lib` and
@@ -312,7 +331,8 @@ The archive unpacks to a single directory holding `bin/`, `share/`, on Linux
 - `libexec/`, on Linux: the shell a sandboxed build runs as `/bin/sh`.
 
 An install for every user puts the same directory in `/nix/var/nova-nix`, where
-only root can change it, and its `bin/` on every user's `PATH`.
+only root can change it, or on Windows in `C:\Program Files\nova-nix`, where only
+administrators can, and its `bin/` on every user's `PATH`.
 
 ## Checksums
 
