@@ -1188,9 +1188,24 @@ jobs:
           sh install.sh --uninstall --remove-store
           field "${clone}" VolumeName > /dev/null || { echo "deleted the clone" >&2; exit 1; }
           if diskutil info -plist /nix > /dev/null 2>&1; then echo "/nix is still mounted" >&2; exit 1; fi
-          # A process macOS runs can still hold the throwaway image's volume
-          # open, which a plain detach refuses as busy.
-          hdiutil detach -force '/Volumes/nova-nix Store'
+          # Something macOS runs can hold the throwaway image's volume open for a
+          # moment, which a detach refuses as busy: detach is tried again after a
+          # short wait, then forced and tried again, and what holds the volume is
+          # logged before the step fails.
+          detach_attempts=5
+          detach_wait_seconds=3
+          retry_detach() {
+            for _ in $(seq 1 "${detach_attempts}"); do
+              if hdiutil detach "$@"; then return 0; fi
+              sleep "${detach_wait_seconds}"
+            done
+            return 1
+          }
+          if ! retry_detach '/Volumes/nova-nix Store' && ! retry_detach -force '/Volumes/nova-nix Store'; then
+            sudo lsof +D '/Volumes/nova-nix Store' || true
+            hdiutil info
+            exit 1
+          fi
 
   # install.sh --daemon on machines that start with nothing: the build users,
   # the store's owner, the service and the startup files it makes, a user who
