@@ -1710,6 +1710,13 @@ jobs:
             # /tmp in it is open to everyone, so it is not looked into.
             others=$(sudo find /nix/store -path /nix/store/.nova-nix/builds -prune -o ! -user root -print)
             [ -z "${others}" ] || fail "the store holds what root does not own: ${others}"
+            # What is in /nix outside the store is root's and closed to everyone
+            # else, but for the daemon's socket and the links the program's
+            # release holds.
+            others=$(sudo find /nix -mindepth 1 \( -path /nix/store -o -path /nix/.fseventsd -o -path /nix/.Trashes \
+              -o -path /nix/.Spotlight-V100 -o -path /nix/.TemporaryItems \) -prune -o \
+              \( ! -user root -o \( ! -type l ! -type s \( -perm -0020 -o -perm -0002 -o -perm -4000 -o -perm -2000 \) \) \) -print)
+            [ -z "${others}" ] || fail "/nix holds what root does not own or others can change: ${others}"
             others=$(sudo find "${daemon_root}" ! -user root -print)
             [ -z "${others}" ] || fail "the program holds what root does not own: ${others}"
             writable=$(sudo find "${daemon_root}" ! -type l \( -perm -0020 -o -perm -0002 \) -print)
@@ -2086,6 +2093,76 @@ jobs:
           rmdir "${daemon_record}"
           no_daemon_traces
 
+      # What the daemon reads and runs as root is all in /nix, so an entry in it
+      # that is another account's, or a link, a socket or a pipe the runner
+      # made, is not given to root: root would be led to what the runner chose.
+      - name: What the runner or another account left in /nix outside the store is refused
+        run: |
+          set -euo pipefail
+          . "${RUNNER_TEMP}/daemon.sh"
+          mkdir -p /nix/var/nix/profiles
+          ln -s /tmp /nix/var/nix/profiles/default
+          refused 1 'is a link or another kind that is not a file or a directory' --daemon --from "${RELEASE_DIR}"
+          no_service
+          expect_status /nix "$(id -un):$(id -gn) 755"
+          [ -L /nix/var/nix/profiles/default ] || fail "the link was removed"
+          rm /nix/var/nix/profiles/default
+          sudo touch /nix/var/nix/other
+          sudo chown "${OTHER_USER}" /nix/var/nix/other
+          refused 1 "is neither root's nor $(id -un)'s" --daemon --from "${RELEASE_DIR}"
+          no_service
+          [ -e /nix/var/nix/other ] || fail "the entry was removed"
+          sudo rm -r /nix/var
+          no_daemon_traces
+
+      # A file only root can read, or one that runs as root, can be in the store
+      # under another name, as a hard link makes it. Giving the store to root
+      # would serve it to every account, or change it through its other name.
+      - name: A hard link to a file of the system's, or a set-id file of root's, is refused
+        run: |
+          set -euo pipefail
+          . "${RUNNER_TEMP}/daemon.sh"
+          sudo cp /bin/sh /nix/store/set-id-root
+          sudo chmod 4755 /nix/store/set-id-root
+          refused 1 'sets a user or group id and is not' --daemon --from "${RELEASE_DIR}"
+          no_service
+          case $(status /nix/store/set-id-root) in
+            *' 4755') ;;
+            *) fail "the set-id file was changed" ;;
+          esac
+          sudo rm /nix/store/set-id-root
+          no_daemon_traces
+
+      - name: A hard link to a file of root's is refused, and the file is as it was (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          . "${RUNNER_TEMP}/daemon.sh"
+          before=$(stat -c '%U:%G %a' /usr/bin/sudo)
+          sudo ln /usr/bin/sudo /nix/store/linked-sudo
+          refused 1 "is root's and has more than one name" --daemon --from "${RELEASE_DIR}"
+          [ "$(stat -c '%U:%G %a' /usr/bin/sudo)" = "${before}" ] || fail "sudo changed"
+          sudo rm /nix/store/linked-sudo
+          no_daemon_traces
+
+      # A mount shows what its maker chooses, and an unprivileged one, as a FUSE
+      # mount is, can be made by any account while the install runs.
+      - name: A mount inside /nix is refused (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          . "${RUNNER_TEMP}/daemon.sh"
+          unmount() { sudo umount /nix/mounted 2> /dev/null || true; }
+          trap unmount EXIT
+          sudo mkdir /nix/mounted
+          sudo mount -t tmpfs tmpfs /nix/mounted
+          refused 1 '/nix/mounted is a mount point inside /nix' --daemon --from "${RELEASE_DIR}"
+          no_service
+          unmount
+          trap - EXIT
+          sudo rmdir /nix/mounted
+          no_daemon_traces
+
       # An ACL entry that gives another account write access shows as a group
       # write bit, so /nix is not the runner's alone and is refused, with
       # nothing changed.
@@ -2197,8 +2274,14 @@ jobs:
         run: |
           set -euo pipefail
           . "${RUNNER_TEMP}/daemon.sh"
-          mkdir -p /nix/var/nix
-          plant_acls /nix /nix/store /nix/var /nix/var/nix "${MARKER}"
+          mkdir -p /nix/var/nix/profiles/per-user
+          # What the runner keeps in /nix outside the store becomes root's, with
+          # no write bit for group or other, no set-id bit and no ACL entry.
+          kept=/nix/var/nix/profiles/per-user/notes
+          echo kept > "${kept}"
+          chmod 4777 "${kept}"
+          chmod 777 /nix/var/nix/profiles/per-user
+          plant_acls /nix /nix/store /nix/var /nix/var/nix /nix/var/nix/profiles/per-user "${kept}" "${MARKER}"
           [ -n "$(acls_in /nix)" ] || fail "no ACL entry was put on /nix"
           write_record converting
           sudo chown 0:0 /nix
@@ -2212,6 +2295,10 @@ jobs:
           lines_once
           [ "$(identity "${MARKER}")" = "${MARKER_IDENTITY}" ] || fail "the store's marker was replaced"
           expect_status "${MARKER}" "root:${root_group} 444"
+          expect_status "${kept}" "root:${root_group} 755"
+          expect_status "$(dirname "${kept}")" "root:${root_group} 755"
+          # A removal leaves what the daemon does not keep, which is root's now.
+          sudo rm -r /nix/var/nix/profiles
 
       - name: The build users are made as upstream makes them
         run: |

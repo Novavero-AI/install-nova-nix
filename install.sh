@@ -2155,6 +2155,96 @@ first_store_offender() {
     -o \( ! -type l -perm -0002 \) \) -print -quit
 }
 
+# Prints the first entry in directory $1, the store and the state outside it, that
+# is a way for this user to put a file of the system's in what root is given, and
+# nothing when there is none: a file that sets a user or group id and is not the
+# user $2's, which is a hard link to a program such as sudo, and, when $3 is yes,
+# a file that root owns and has another name, as a hard link makes it. Only the
+# first look takes the second, since a store that was given to root and has gone
+# through a run that stopped holds hard links that builds made, which root owns.
+# The take changes nothing that root owns but ACL entries, so a link made after
+# the look does little harm; this refuses what is there to start with, since a
+# hard link to a file only root can read would be served to every account as
+# store content. The builds under the store's state directory are looked into.
+# Fails when part of it cannot be read.
+first_hazard() {
+  if [ "$3" = yes ]; then
+    find_nix "$1" \( \( \( -perm -4000 -o -perm -2000 \) ! -user "$2" \) \
+      -o \( ! -type d -links +1 -user "${root_uid}" \) \) -print -quit
+  else
+    find_nix "$1" \( \( -perm -4000 -o -perm -2000 \) ! -user "$2" \) -print -quit
+  fi
+}
+
+# Runs find as root over what is in directory $1 with the arguments after it, as
+# an expression that follows its own prunes: it does not look into the
+# directories macOS keeps in a volume for itself, which are root's and the
+# system's to change. The arguments print what they find.
+find_nix() {
+  search_root=$1
+  shift
+  as_root "${find}" "${search_root}" -mindepth 1 \
+    \( -path "${search_root}/.fseventsd" -o -path "${search_root}/.Trashes" \
+    -o -path "${search_root}/.Spotlight-V100" -o -path "${search_root}/.TemporaryItems" \) -prune -o "$@"
+}
+
+# Runs find as root over what is in directory $1 but the store, as find_nix does.
+# The state is what the daemon reads and runs as root, outside the store.
+state_find() {
+  state_root=$1
+  shift
+  find_nix "${state_root}" -path "${state_root}/store" -prune -o "$@"
+}
+
+# Prints the first entry of the state in directory $1 that neither root nor the
+# user $2 owns, or that is not a file or a directory and is not root's, which
+# are the only kinds the take gives to root: a link, a socket or a pipe of this
+# user's is somewhere root would be led to or could be answered from. Nothing
+# when there is none. Fails when part of it cannot be read.
+first_state_foreign() {
+  state_find "$1" \( \( ! -user "${root_uid}" ! -user "$2" \) \
+    -o \( ! -user "${root_uid}" ! -type f ! -type d \) \) -print -quit
+}
+
+# Prints the first mount point inside directory $1, and nothing when there is
+# none. What a mount shows there is not what the directory holds, and one that
+# another account made, as a FUSE mount is made, could show root's tools files of
+# its own after the install looked. The mount table lists a mount whatever
+# device it is on. Fails when the table cannot be read.
+first_mount_below() {
+  case ${os} in
+    linux) awk -v root="$1" 'index($5, root "/") == 1 { print $5; exit }' /proc/self/mountinfo ;;
+    macos)
+      /sbin/mount | awk -v root="$1" '{
+        at = index($0, " on " root "/")
+        if (at > 0) {
+          mounted = substr($0, at + 4)
+          sub(/ \([^(]*\)$/, "", mounted)
+          print mounted
+          exit
+        }
+      }'
+      ;;
+  esac
+}
+
+# Dies when something in directory $1, which holds the store and the state the
+# daemon reads and runs as root, is a mount, or is a link, another account's or
+# a hard link to a file of the system's, which the take would not make the
+# daemon's to serve. The state is what is in /nix outside the store.
+check_state_tree() {
+  mounted=$(first_mount_below "$1") || die "cannot read the table of mounts"
+  [ -z "${mounted}" ] || die "${mounted} is a mount point inside ${root_shown}, where what it shows is not what the install looks at, and one that another account made could stand in for the store or for what the daemon runs from; unmount it, then run this again"
+  found=$(first_state_foreign "$1" "$(id -u)") \
+    || die "cannot read all of ${root_shown}, so whose it is cannot be told; leaving it in place"
+  [ -z "${found}" ] || die "${root_shown}${found#"$1"} is neither root's nor $(id -un)'s, or is $(id -un)'s and is a link or another kind that is not a file or a directory, so it is not this installer's to take over; leaving it in place"
+  if [ "$(record_state_in "$1")" != "${state_installed}" ]; then
+    found=$(first_hazard "$1" "$(id -u)" "${hazard_links}") \
+      || die "cannot read all of ${root_shown}, so what is in it cannot be told; leaving it in place"
+    [ -z "${found}" ] || die "${root_shown}${found#"$1"} sets a user or group id and is not $(id -un)'s, or is root's and has more than one name, as a hard link to a file of the system's has, so the daemon could serve what is not the store's; remove it, then run this again"
+  fi
+}
+
 # Dies when a directory the daemon keeps its state in, under directory $1, is a
 # link or is not a directory, can be changed by an account other than its owner,
 # or has an owner that is neither root nor this user. A directory of this user's
@@ -2277,6 +2367,9 @@ check_daemon_store() {
   check_record_path "$1"
   owner=$(owner_of "$1") || die "cannot read the owner of ${root_shown}, so whose store it holds cannot be told; leaving it in place"
   recorded_state=$(record_state_in "$1")
+  if [ -z "${hazard_links}" ]; then
+    if [ -z "${recorded_state}" ]; then hazard_links=yes; else hazard_links=no; fi
+  fi
   if [ "${owner}" != "${root_uid}" ]; then
     user_owned=yes
   else
@@ -2294,6 +2387,7 @@ check_daemon_store() {
     check_store_owner "$1" "${2:-}" "${3:-}"
   fi
   check_daemon_dirs "$1"
+  check_state_tree "$1"
   note_acl_scan "$1"
 }
 
@@ -2379,13 +2473,20 @@ take_dir() {
   clear_acls "$1" || die "could not clear the ACL entries of $1"
 }
 
-# Gives the tree at $1, which is not a link, to root, and closes it: no write bit
-# for group or other, no set-user-id or set-group-id bit, which a file this user
-# made would keep once it was root's, and no ACL entry. The owner goes first, for
-# the reason take_dir gives.
+# Gives what this user owns in the tree at $1, which is not a link, to root, and
+# closes it: no write bit for group or other, no set-user-id or set-group-id bit,
+# which a file this user made would keep once it was root's, and no ACL entry.
+# What root or another account owns is left as it is, so that a hard link to a
+# program of the system's is not changed through its other name, and a file left
+# that is not root's is found by check_tree_taken. The bits go before the owner
+# does, since a bit left on a file that is root's would make it run as root, and
+# the ACL entries go last, from files that only root can change again.
 take_tree() {
-  as_root "${chown}" -R -h 0:0 "$1" || die "could not give $1 to root"
-  as_root "${chmod}" -R go-w,u-s,g-s "$1" || die "could not close $1 to everyone but root"
+  taker=$(id -u)
+  as_root "${find}" "$1" -user "${taker}" ! -type l -exec "${chmod}" go-w,u-s,g-s {} + \
+    || die "could not close $1 to everyone but root"
+  as_root "${find}" "$1" -user "${taker}" -exec "${chown}" -h 0:0 {} + \
+    || die "could not give $1 to root"
   clear_acls_below "$1" || die "could not clear the ACL entries in $1"
 }
 
@@ -2395,16 +2496,23 @@ take_tree() {
 # else, so a tree that passes stays as it is.
 check_tree_taken() {
   found=$(as_root "${find}" "$1" ! -user "${root_uid}" -print -quit) || die "cannot read all of $1"
-  [ -z "${found}" ] || die "${found} was made while $1 was given to root, and is not root's; run this again"
+  [ -z "${found}" ] || die "${found} is not root's, since it was made while $1 was given to root or belongs to an account other than $(id -un); run this again, or remove it"
   found=$(first_acl "$1" tree)
   [ -z "${found}" ] || die "${found} was given an ACL entry while $1 was given to root; run this again"
 }
 
-# Dies unless the store is the daemon's alone now: everything in it root's or a
-# build user's, closed to everyone else, and free of ACL entries.
+# Dies unless the store is the daemon's alone now: everything in it, the builds
+# under its state directory included, root's or a build user's with the group of
+# root or of the build users, closed to everyone else, setting no user or group
+# id, and free of ACL entries. A build that a daemon was running meanwhile left
+# its directories open, and a run again takes them.
 check_store_taken() {
-  found=$(first_store_offender "${store}" "${root_uid}") || die "cannot read all of ${store}"
-  [ -z "${found}" ] || die "${found} is not root's or a build user's, or everyone can change it, since it changed while ${store} was given to root; run this again"
+  found=$(as_root "${find}" "${store}" -mindepth 1 \
+    \( \( ! -user "${root_uid}" ! \( -uid +"${uid_above}" -uid -"${uid_below}" \) \) \
+    -o \( ! -group 0 ! -group "${build_gid}" \) \
+    -o \( ! -type l \( -perm -0002 -o -perm -4000 -o -perm -2000 \) \) \) -print -quit) \
+    || die "cannot read all of ${store}"
+  [ -z "${found}" ] || die "${found} is not root's or a build user's, or has another group, or everyone can change it or it sets a user or group id, since it changed while ${store} was given to root; run this again"
   found=$(first_acl "${store}" tree)
   [ -z "${found}" ] || die "${found} was given an ACL entry while ${store} was given to root; run this again"
 }
@@ -2505,6 +2613,86 @@ freeze_program() {
   done
 }
 
+# Prints the first entry of the state in directory $1 that ACL entries or another
+# owner than root's make this user's to change, and nothing when there is none.
+# Fails when part of it cannot be read.
+first_state_untaken() {
+  found=$(state_find "$1" ! -user "${root_uid}" -print -quit) || die "cannot read all of $1"
+  if [ -z "${found}" ] && [ "${acl_scan}" = yes ]; then
+    found=$(first_state_acl "$1")
+  fi
+  printf '%s\n' "${found}"
+}
+
+# Prints the first entry of the state in directory $1 that has an ACL entry, and
+# nothing when there is none. One entry at a time is listed, so that the store,
+# which is looked into on its own, is not.
+first_state_acl() {
+  case ${os} in
+    linux)
+      acl_listing=$(state_find "$1" ! -type l -exec "${getfacl}" --skip-base --absolute-names {} +) \
+        || die "could not read the ACL entries of what $1 holds outside the store"
+      printf '%s\n' "${acl_listing}" | sed -n 's/^# file: //p' | head -n 1
+      ;;
+    macos)
+      acl_listing=$(state_find "$1" -acl -print -quit) \
+        || die "could not read the ACL entries of what $1 holds outside the store"
+      printf '%s\n' "${acl_listing}"
+      ;;
+  esac
+}
+
+# Gives what this user owns of the state in directory $1 to root, and closes it,
+# as take_tree does the store: files and directories only, since a link, a
+# socket or a pipe this user made is not something root is to be led to or
+# answered from, and one left is found by check_state_taken.
+take_state() {
+  taker=$(id -u)
+  state_find "$1" -user "${taker}" ! -type l \( -type f -o -type d \) -exec "${chmod}" go-w,u-s,g-s {} + \
+    || die "could not close what $1 holds outside the store to everyone but root"
+  state_find "$1" -user "${taker}" ! -type l \( -type f -o -type d \) -exec "${chown}" -h 0:0 {} + \
+    || die "could not give what $1 holds outside the store to root"
+  if [ "${acl_scan}" = yes ]; then
+    case ${os} in
+      linux) state_find "$1" ! -type l -exec "${setfacl}" -b {} + ;;
+      macos) state_find "$1" ! -type l -exec "${chmod}" -N {} + ;;
+    esac || die "could not clear the ACL entries of what $1 holds outside the store"
+  fi
+}
+
+# Dies when what the state in directory $1 holds, taken for root, is not root's
+# and closed: it is another account's, can be changed by group or other, sets a
+# user or group id, carries an ACL entry, or is a link, which something made
+# while it was being taken could be. The program's directories hold what the
+# release holds, links included, and are looked at by program_dir_ok.
+check_state_taken() {
+  found=$(state_find "$1" \( \( ! -user "${root_uid}" \) \
+    -o \( ! -type l ! -type s \( -perm -0020 -o -perm -0002 -o -perm -4000 -o -perm -2000 \) \) \) -print -quit) \
+    || die "cannot read all of $1"
+  [ -z "${found}" ] || die "${found} is not root's alone, since it changed while what $1 holds outside the store was given to root; run this again"
+  found=$(state_find "$1" \( -path "${daemon_root}" -o -path "${daemon_root}.new.*" -o -path "${daemon_root}.previous.*" \) \
+    -prune -o -type l -print -quit) || die "cannot read all of $1"
+  [ -z "${found}" ] || die "${found} is a link, which root would follow to a place its owner chose; remove it, then run this again"
+  if [ "${acl_scan}" = yes ]; then
+    found=$(first_state_acl "$1")
+    [ -z "${found}" ] || die "${found} was given an ACL entry while what $1 holds outside the store was given to root; run this again"
+  fi
+}
+
+# Gives what is in /nix outside the store to root, once /nix is root's and its
+# directories are taken, and dies when any of it is not root's afterwards: the
+# files the daemon reads and runs as root are all in it, and an entry another
+# account owns could be changed by that account.
+freeze_state() {
+  found=$(first_state_untaken "${nix_root}") || exit 1
+  if [ -n "${found}" ]; then
+    take_state "${nix_root}"
+    check_state_taken "${nix_root}"
+  fi
+  found=$(state_find "${nix_root}" ! -user "${root_uid}" -print -quit) || die "cannot read all of ${nix_root}"
+  [ -z "${found}" ] || die "${found} belongs to an account other than root, which could change what root reads or runs from it; leaving it in place"
+}
+
 # Gives /nix, the directories the daemon keeps its state in and the program's
 # directory to root, and records that /nix is root's, before anything is read
 # from them to decide or is given to anyone: until they are root's, this user can
@@ -2531,6 +2719,7 @@ freeze_nix() {
     fi
   done
   freeze_program
+  freeze_state
 }
 
 # Gives the store to the daemon: the store and everything in it to root, and the
@@ -3586,6 +3775,7 @@ check_nix_without_store() {
     *) die "${nix_root} belongs to uid ${owner}, not to root or $(id -un); leaving it in place" ;;
   esac
   check_daemon_dirs "${nix_root}"
+  check_state_tree "${nix_root}"
   note_acl_scan "${nix_root}"
 }
 
@@ -3827,6 +4017,10 @@ main() {
   user_owned=no
   acl_scan=no
   previous_ours=no
+  # Whether a root's file with another name, a hard link, is refused in what is
+  # given to root: set by the first look at /nix, which finds it empty only when
+  # no run has given anything to root yet.
+  hazard_links=
   # Whether root access has been checked, after which root looks at paths that
   # are closed to this user.
   root_checked=no
