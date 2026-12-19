@@ -3,8 +3,9 @@
 `install.sh --daemon` installs nova-nix once for every user of a Linux or macOS
 machine. nova-nix's daemon runs as a service of the machine, owns the store and
 builds for the other users, each build as one of a set of build users, so a
-build runs as neither the user who asked for it nor root. Windows installs
-nova-nix for the current user only.
+build runs as neither the user who asked for it nor root. On Windows,
+`install.ps1 -Daemon` does the same with nova-nix's Windows service,
+[below](#on-windows); the sections before it are for Linux and macOS.
 
 ## What it needs
 
@@ -210,3 +211,129 @@ root-owned `/nix` that holds more than an empty directory shows no sign that thi
 installer made it. A run that stops partway, once the record is written, is
 finished by running it again. What `/nix` holds outside the store that the daemon
 does not keep stays, and is root's.
+
+## On Windows
+
+`install.ps1 -Daemon` installs nova-nix once for every user of a Windows machine.
+nova-nix's service owns the store in `C:\nix` and builds for the other users,
+each build as one of a set of build accounts, so a build runs as neither the user
+who asked for it nor SYSTEM.
+
+### What it needs
+
+- An elevated, 64-bit PowerShell, on an administrator's account that is not
+  SYSTEM. A 32-bit PowerShell, a PowerShell that is not elevated and SYSTEM are
+  each refused.
+- Windows 10 version 1809 (build 17763) or Windows Server 2019, or later.
+- nova-nix 0.17.0.0 or newer. An older `-Version` is refused. The release's
+  Windows archive holds `nova-nix-sandbox.exe` beside `nova-nix.exe`, which the
+  service needs.
+- A `C:\nix`, if there is one, on NTFS, that holds the directory `store` alone.
+  Everything in it must belong to the account that runs the installer, SYSTEM,
+  Administrators or the service, and no other account may change any of it,
+  except that the groups `nixbld` and `nixfod`, and the sandbox their builds run
+  in, may create entries in `C:\nix\store`. The installer refuses anything else
+  before it changes anything. A `C:\nix` that nova-nix has handed to its service
+  is checked at its two directories alone, since the service's builds own what is
+  below them. nova-nix makes a store that is missing.
+
+nova-nix's reference for `daemon install` lists what else it refuses.
+
+Developer Mode (Settings, For developers) is not required, and without it the
+service and the accounts it builds as cannot make the symbolic links a package
+holds, so downloading or building one fails. The installer warns when it is off.
+
+### Install
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1))) -Daemon
+```
+
+The one-line form that pipes the script to `iex` takes no arguments, so this one
+passes `-Daemon` to the script block. `-Version` and `-From` work as the README's
+[table](../../README.md#versions-and-upgrades) describes, and `-Daemon` does not
+go with `-StoreOnly`.
+
+The installer, and then nova-nix run on the unpacked program, refuse what is wrong
+before anything changes outside a scratch folder in `C:\Program Files`. From the
+point the program is in place, an install that stops is finished by running the
+installer again, or removed with `-Daemon -Uninstall`.
+
+Open a new terminal, and nova-nix is on its `Path`:
+
+```console
+> nova-nix eval --expr '1 + 2'
+3
+```
+
+### What it sets up
+
+- **The program**, in `C:\Program Files\nova-nix`, owned by Administrators, with
+  `uninstall.ps1` beside it. Only administrators can change it, which the service
+  requires of the program it runs and of every folder on the way to it.
+- **The machine `Path`**: `%USERPROFILE%\.nix-profile\bin`, a reference that
+  each user's own profile folder resolves, and then the program's `bin\`.
+- **The build accounts**: the local groups `nixbld` and `nixfod`, and the accounts
+  in them, `nixbld1` to `nixbld32` for ordinary builds and `nixfod1` to `nixfod8`
+  for fixed-output builds. They cannot log on interactively, through the network
+  or through Remote Desktop.
+- **The store**, `C:\nix\store`, which the service owns. Users can read it and
+  add to it through the service, and cannot write it.
+- **The service**, `nova-nix`, which runs as `NT SERVICE\nova-nix`, starts at boot,
+  is started again if it fails, and is started now. Its messages go to the
+  Application event log under the source `nova-nix`.
+- **`%ProgramData%\nix`**, where the settings the service reads go.
+- **An entry in Installed apps**, `nova-nix (all users)`.
+
+### Coming from an install for one user
+
+An install in `%LOCALAPPDATA%\Programs\nova-nix` is removed first, keeping the
+store:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1))) -Uninstall
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1))) -Daemon
+```
+
+The second command hands the store to the service, and what you built stays in
+it. The installer refuses to install for one user, to set up a store with
+`-StoreOnly` and to remove the store with `-Uninstall -RemoveStore` while the
+service has the store.
+
+### Upgrade
+
+Run the install again. The installer stops the service, which waits for the
+builds it is running to end, for up to 100 seconds, puts the new program in its
+place, has nova-nix register the service again, and starts it. The accounts and
+the store stay as they are. Where the program cannot be replaced, the installer
+says so, leaves the previous program in place and starts the service again.
+
+### Check that it runs
+
+```powershell
+Get-Service nova-nix
+Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'nova-nix' } -MaxEvents 20
+```
+
+Any user can then build through the service, as one of its build accounts.
+
+### Change its settings
+
+The service reads `%ProgramData%\nix\nix.conf` when it starts. Edit it as an
+administrator, then run `Restart-Service nova-nix`.
+
+### Uninstall
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1))) -Daemon -Uninstall
+```
+
+This stops and removes the service, the build accounts and the program, takes the
+program's `Path` entries out of the machine `Path`, and removes the entry in
+Installed apps, whose Uninstall does the same after asking Windows for
+administrator rights. The store goes to the administrator who ran it, and
+`-RemoveStore` removes it, once the installer finds it that administrator's as
+the README's [store section](../../README.md#the-store) describes, and the
+profiles and caches nova-nix keeps for that user. `%ProgramData%\nix` stays. `-Uninstall` without `-Daemon` leaves an install
+for every user in place. A run that stops partway is finished by running it
+again.
