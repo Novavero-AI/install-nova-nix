@@ -156,9 +156,13 @@ volume mounted at `C:\nix`.
 
 A virtual disk (a `.vhdx` file) can hold the store as a disk does, with its
 image file kept as closed as the store: whoever can change the file can
-change the store while the disk is detached, and Windows checks every open
-of a file on the attached disk against the image file's permissions as well
-as the file's own, so they must let in the account the store is for.
+change the store while the disk is detached. Windows also checks every open
+of a file on the attached disk against the permissions the image file had
+when the disk was attached, as well as against the file's own, and nova-nix
+opens each path it adds to the store to set that path's owner and
+permissions, which Modify does not allow. So give the account the store is
+for full control of the image file before you attach the disk, or detach it
+and attach it again once you have.
 
 ### For every user
 
