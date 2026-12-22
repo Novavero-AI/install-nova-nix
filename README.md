@@ -34,13 +34,21 @@ $ nova-nix eval --expr '1 + 2'
 3
 ```
 
-nova-nix is installed in `~/.nova-nix`, or `%LOCALAPPDATA%\Programs\nova-nix`
-on Windows. Its `bin/` goes on `PATH` through `~/.profile`, the bash startup
-files you have, `~/.zshenv` when zsh is installed (and `$ZDOTDIR/.zshenv` when
-that is another file) and fish's `conf.d` when fish is, or through your user
-`Path` on Windows. Ahead of it goes `~/.nix-profile/bin`, or
-`%USERPROFILE%\.nix-profile\bin` on Windows, where nova-nix's default profile
-keeps the programs of the packages added to it, so they come first on `PATH`.
+nova-nix, and the programs of the packages you add to its default profile, are
+in:
+
+| | macOS and Linux | Windows |
+| --- | --- | --- |
+| nova-nix | `~/.nova-nix` | `%LOCALAPPDATA%\Programs\nova-nix` |
+| Default profile | `~/.nix-profile/bin` | `%USERPROFILE%\.nix-profile\bin` |
+
+On `PATH` the profile's directory comes first, then nova-nix's `bin/`. On
+Windows both go in your user `Path`. Elsewhere they go in:
+
+- `~/.profile` and the bash startup files you have
+- `~/.zshenv` when zsh is installed, and `$ZDOTDIR/.zshenv` when that is
+  another file
+- fish's `conf.d` when fish is installed
 
 ### The store
 
@@ -50,56 +58,76 @@ needs `--store`:
 - **Linux**: `/nix`, created with `sudo` and owned by you.
 - **macOS**: `/nix`, on a case-sensitive APFS volume of its own named
   `nova-nix Store`, created with `sudo` on the disk `/` is on.
-  `/etc/synthetic.conf` makes the mount point, and a LaunchDaemon mounts the
-  volume there at boot with the options `/etc/fstab` gives it, as upstream
-  Nix's installer does. The volume is not encrypted, even when FileVault is
-  on.
+  `/etc/synthetic.conf` makes the mount point. A LaunchDaemon mounts the volume
+  there at boot with the options `/etc/fstab` gives it, as upstream Nix's
+  installer does. The volume is not encrypted, even when FileVault is on.
 - **Windows**: `C:\nix`, created so that only you, SYSTEM and Administrators
   can change it. nova-nix makes symbolic links, which Windows allows only in
-  Developer Mode (Settings, For developers) or an elevated shell, and the
-  installer says so when neither is on.
-
-An install, and an uninstall that removes the store, first checks that the store
-is yours. On Linux and macOS, `/nix` and everything in its store must be
-yours and writable by no one else, and `/nix` must not be a link. On Linux a
-`/nix` of root's that holds nothing at all is given to you; on macOS, so is the
-root of a store volume this installer recorded, when it is root's and holds only
-entries macOS makes there itself, which are left as they are. On Windows,
-`C:\nix` and everything in it must belong to you, SYSTEM or Administrators and
-grant no other account a change, whether directly or inherited from `C:\`; read
-and execute for Users is fine, and so is the right nova-nix gives its build
-accounts' local group, `nixbld`, to create entries in `C:\nix\store` and nothing
-else, by an entry on that directory alone. Where a volume is mounted at
-`C:\nix`, that holds for the folder and for the volume's root, and System Volume
-Information, which Windows keeps in every volume's root, is passed over. A store
-that is not yours, or whose owner cannot be read, is left alone, and the
-installer stops before changing anything. A `C:\nix` that
-nova-nix 0.10.0.0 or earlier made itself carries the drive root's grant of
-modify to every signed-in user, so it is refused too: move it aside, and the
-installer makes a new one. One that nova-nix 0.11.0.0 or later made grants
-other users nothing, and the installer accepts it.
+  Developer Mode (Settings, For developers) or an elevated shell. The installer
+  says so when neither is on.
 
 Where upstream Nix already manages `/nix/store`, the installer leaves it alone,
 and nova-nix needs a store of its own through `--store`.
 
+#### The ownership check
+
+An install, and an uninstall that removes the store, first checks that the store
+is yours. A store that is not yours, or whose owner cannot be read, is left
+alone, and the installer stops before changing anything.
+
+On Linux and macOS:
+
+- `/nix` and everything in its store must be yours and writable by no one else.
+- `/nix` must not be a link.
+- On Linux, a `/nix` of root's that holds nothing at all is given to you.
+- On macOS, the root of a store volume this installer recorded is given to you
+  when it is root's and holds only entries macOS makes there itself. Those are
+  left as they are.
+
+On Windows:
+
+- `C:\nix` and everything in it must belong to you, SYSTEM or Administrators and
+  grant no other account a change, whether directly or inherited from `C:\`.
+- Read and execute for Users is fine. So is the right nova-nix gives `nixbld`,
+  its build accounts' local group, to create entries in `C:\nix\store` and
+  nothing else, by an entry on that directory alone.
+- Where a volume is mounted at `C:\nix`, all of this holds for the folder and
+  for the volume's root. System Volume Information, which Windows keeps in every
+  volume's root, is passed over.
+
+A `C:\nix` that nova-nix 0.10.0.0 or earlier made itself is refused, since it
+carries the drive root's grant of modify to every signed-in user. Move it aside,
+and the installer makes a new one. One that nova-nix 0.11.0.0 or later made
+grants other users nothing, and is accepted.
+
 ### The store on another disk
 
 On Windows the store can live on another disk and keep its path, so what you
-build and download stays the same as what the binary cache holds: mount an
-NTFS volume of that disk at `C:\nix`, and nowhere else. The installer accepts
-`C:\nix` when it is the folder a volume is mounted in, as the mount manager
-reports it, holds the folder and the volume's root to the checks above, and
-gives both the store's permissions. It refuses a junction at `C:\nix`, which
-leads to a directory rather than a volume's root, and a volume that also has
-a drive letter or another folder, which would give the store a second path.
+build and download stays the same as what the binary cache holds. Mount an NTFS
+volume of that disk at `C:\nix`, and nowhere else. The installer holds the mount
+to these rules:
 
-These steps need an administrator. Where the account the store is for is
-one, run them all in PowerShell started as an administrator, signed in as
-that account. Where it is not, run steps 1 and 5 as that account and steps 2
-to 4 as an administrator, and in step 3 give the root to that account rather
-than to Administrators (`icacls $root /setowner <account>`): the install, run
-as that account, writes the root's permissions, which only its owner or an
-administrator may.
+- `C:\nix` must be the folder a volume is mounted in, as the mount manager
+  reports it. A junction there is refused, since it leads to a directory rather
+  than a volume's root.
+- A volume that also has a drive letter or another folder is refused, since that
+  would give the store a second path.
+- The folder and the volume's root must each pass
+  [the ownership check](#the-ownership-check). The installer gives both the
+  store's permissions.
+
+A volume is mounted only in an empty folder, so move a store already in
+`C:\nix` aside first.
+
+The steps need an administrator:
+
+- Where the account the store is for is an administrator, run them all in
+  PowerShell started as an administrator, signed in as that account.
+- Where it is not, run steps 1 and 5 as that account and steps 2 to 4 as an
+  administrator. In step 3 give the root to that account rather than to
+  Administrators (`icacls $root /setowner <account>`). The install, run as that
+  account, writes the root's permissions, which only its owner or an
+  administrator may.
 
 1. Make `C:\nix`, empty, with the store's permissions:
 
@@ -107,10 +135,10 @@ administrator may.
    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1))) -StoreOnly
    ```
 
-2. Make the volume, here on all the free space of disk 1 (`Get-Disk` lists
-   the disks; a new disk is initialised first, with
-   `Initialize-Disk -Number 1 -PartitionStyle GPT`), with a drive letter for
-   the next step, and mount it at `C:\nix`:
+2. Make the volume, with a drive letter for the next step, and mount it at
+   `C:\nix`. This one takes all the free space of disk 1; `Get-Disk` lists the
+   disks. Initialise a new disk first, with
+   `Initialize-Disk -Number 1 -PartitionStyle GPT`.
 
    ```powershell
    $partition = New-Partition -DiskNumber 1 -UseMaximumSize -AssignDriveLetter
@@ -119,24 +147,29 @@ administrator may.
    $root = "$($partition.DriveLetter):\"
    ```
 
-3. A new volume's root belongs to the account that formatted it, NETWORK
-   SERVICE for `Format-Volume`, and grants other accounts the right to change
-   what is in it: CREATOR OWNER's entry gives whoever creates a file or folder
-   in it full control of what they create, and Users may create folders in it
-   and files in those folders. A root formatted another way can also let
-   Authenticated Users, every signed-in user, modify it. The installer refuses
-   each of these, so give the root to Administrators and take those grants
-   away; the installer then gives the root the store's permissions, which let
-   Users read and run what it holds again. `icacls` given `C:\nix` works on
-   the folder itself, so name the root by its drive letter:
+3. Give the volume's root to Administrators, and take away the grants that let
+   other accounts change what is in it. The installer refuses a new volume's
+   root for each of these:
+
+   - It belongs to the account that formatted it, NETWORK SERVICE for
+     `Format-Volume`.
+   - CREATOR OWNER's entry gives whoever creates a file or folder in it full
+     control of what they create.
+   - Users may create folders in it, and files in those folders.
+   - Formatted another way, it can also let Authenticated Users, every signed-in
+     user, modify it.
+
+   `icacls` given `C:\nix` works on the folder itself, so name the root by its
+   drive letter:
 
    ```powershell
    icacls $root /setowner *S-1-5-32-544
    icacls $root /remove:g *S-1-3-0 *S-1-5-32-545 *S-1-5-11
    ```
 
-   A volume formatted elsewhere may carry other grants; the installer names
-   each one it refuses.
+   The installer then gives the root the store's permissions, which let Users
+   read and run what it holds again. A volume formatted elsewhere may carry
+   other grants; the installer names each one it refuses.
 
 4. Take the drive letter away, so the store has one path:
 
@@ -147,23 +180,24 @@ administrator may.
 5. Install as above. A refusal names what another account can still own or
    change, or the volume's other path.
 
-A volume is mounted only in an empty folder, so move a store already in
-`C:\nix` aside first. The volume's permissions protect the store only while
-the disk is attached to this machine: anyone who attaches it to another
-machine can change what it holds. To carry builds between machines on a
-removable disk, use it as a binary cache rather than as the store.
+The volume's permissions protect the store only while the disk is attached to
+this machine: anyone who attaches it to another machine can change what it
+holds. To carry builds between machines on a removable disk, use it as a binary
+cache rather than as the store.
+
 `-Uninstall -RemoveStore` removes the store from the volume and leaves the
 volume mounted at `C:\nix`.
 
-A virtual disk (a `.vhdx` file) can hold the store as a disk does, with its
-image file kept as closed as the store: whoever can change the file can
-change the store while the disk is detached. Windows also checks every open
-of a file on the attached disk against the permissions the image file had
-when the disk was attached, as well as against the file's own, and nova-nix
-opens each path it adds to the store to set that path's owner and
-permissions, which Modify does not allow. So give the account the store is
-for full control of the image file before you attach the disk, or detach it
-and attach it again once you have.
+A virtual disk (a `.vhdx` file) can hold the store as a disk does. Keep its
+image file as closed as the store: whoever can change the file can change the
+store while the disk is detached.
+
+Give the account the store is for full control of the image file before you
+attach the disk, or detach it and attach it again once you have. Windows checks
+every open of a file on the attached disk against the file's own permissions,
+and against those the image file had when the disk was attached. nova-nix opens
+each path it adds to the store to set that path's owner and permissions, which
+Modify does not allow.
 
 ### For every user
 
@@ -199,7 +233,7 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero
 
 | `install.sh` | `install.ps1` | Does |
 | --- | --- | --- |
-| `--daemon` | `-Daemon` | Installs nova-nix for every user of the machine: makes the build users, on Windows build accounts, gives the store to nova-nix's daemon, on Windows its service, and starts it now and at boot. With uninstall, removes that install. Not with the store-only flag. |
+| `--daemon` | `-Daemon` | Installs nova-nix [for every user](#for-every-user) of the machine. With uninstall, removes that install. Not with the store-only flag. |
 | `--version VERSION` | `-Version VERSION` | Installs this release rather than the latest. |
 | `--from DIR` | `-From DIR` | Installs the archive in `DIR`, checked against `DIR`'s `SHA256SUMS`, rather than downloading it. Not with the version flag. |
 | `--store-only` | `-StoreOnly` | Sets up the store and installs nothing. |
@@ -211,11 +245,13 @@ it names.
 
 ### Uninstall
 
-On Windows, remove nova-nix from Settings, Apps, Installed apps (Apps &
-features on Windows 10), or from Control Panel's Programs and Features. That
-removes nova-nix, its entry there and the `PATH` entries the installer added,
-and keeps the store in `C:\nix`, so installing again finds everything you
-built or downloaded.
+#### Windows
+
+Remove nova-nix from Settings, Apps, Installed apps (Apps & features on
+Windows 10), or from Control Panel's Programs and Features. That removes
+nova-nix, its entry there and the `PATH` entries the installer added. It keeps
+the store in `C:\nix`, so installing again finds everything you built or
+downloaded.
 
 To remove the store as well, run the uninstaller the install keeps, with
 `-RemoveStore`:
@@ -231,18 +267,27 @@ store it left:
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1))) -Uninstall -RemoveStore
 ```
 
-On Linux and macOS:
+`uninstall.ps1` is a copy of the installer that made the install, so it needs no
+download. Windows PowerShell runs it with its execution policy bypassed for that
+run, which a Group Policy that restricts scripts overrides.
+
+A host that reads a script one statement at a time, such as
+`powershell -Command -` fed from standard input, installs nova-nix without
+`uninstall.ps1` and the Installed apps entry, and says so. The installer's
+uninstall flag removes that install.
+
+#### Linux and macOS
 
 ```sh
 curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.sh | sh -s -- --uninstall --remove-store
 ```
 
-Leave out the remove-store flag to keep the store. Removing the store also
-removes your profiles and what nova-nix recorded of its fetches and downloads;
-while the store stays, so do they.
+Leave out the remove-store flag to keep the store.
 
-An install for every user is removed with the daemon flag added, and the
-uninstall flag alone leaves it:
+#### An install for every user
+
+It is removed with the daemon flag added, and the uninstall flag alone leaves
+it:
 
 ```sh
 curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.sh | sh -s -- --uninstall --daemon
@@ -260,26 +305,23 @@ On Windows, from an elevated PowerShell:
 An install for every user is listed in Installed apps as `nova-nix (all users)`,
 whose Uninstall asks Windows for administrator rights and removes the same.
 
+#### What goes with the store
+
+Removing the store also removes your profiles and what nova-nix recorded of its
+fetches and downloads. While the store stays, so do they. A profile is removed
+only where its links lead into this store, since upstream Nix keeps profiles in
+the same places. Any other link is left, and named.
+
+The store is removed only once [the ownership check](#the-ownership-check) finds
+it yours, and never through a link. With the daemon flag on Windows, the check
+runs once nova-nix has handed the store back, since until then the service owns
+it. On macOS only the volume the installer's own records name is deleted, never
+one with the same name it has no record of.
+
 A `result` link that a build left in a folder leads into the store. On Windows
 remove it with `cmd /c rmdir result`: Windows PowerShell's `Remove-Item` offers
 to delete what the link leads to. Elsewhere, `rm result` removes the link
 alone.
-
-The store is removed only once the check above finds it yours, and never
-through a link. With the daemon flag on Windows, the check runs once nova-nix
-has handed the store back, since until then the service owns it. On macOS only
-the volume the installer's own records name is deleted, never one with the same
-name it has no record of. A profile is removed only where its links lead into
-this store, since upstream Nix keeps profiles in the same places; any other link
-is left, and named.
-
-`uninstall.ps1` is a copy of the installer that made the install, so it needs
-no download, and Windows PowerShell runs it with its execution policy bypassed
-for that run, which a Group Policy that restricts scripts overrides. A host
-that reads a script one statement at a time, such as `powershell -Command -`
-fed from standard input, installs nova-nix without `uninstall.ps1` and the
-Installed apps entry, and says so; the installer's uninstall flag removes that
-install.
 
 ## In GitHub Actions
 
@@ -291,9 +333,9 @@ steps:
 
 The action installs a release on a runner, checks it against the release's
 checksums, puts nova-nix on `PATH` and sets up the store, with the same checks
-as on a machine. [Install nova-nix in GitHub Actions](docs/guides/github-actions.md)
-covers its runners, inputs and outputs, pinning a version and building a
-package.
+as on a machine. [Install nova-nix in GitHub
+Actions](docs/guides/github-actions.md) covers its runners, inputs and outputs,
+pinning a version and building a package.
 
 ## Platform support
 
@@ -317,41 +359,49 @@ The archive unpacks to a single directory holding `bin/`, `share/`, on Linux
 `libexec/`, and nova-nix's README, license and notices. Only `bin/` goes on
 `PATH`. On Windows the installer adds `uninstall.ps1` to that directory.
 
-- `bin/`: the `nova-nix` executable and `nova-nix-sandbox`, the sandbox's helper,
-  which nova-nix finds beside itself. The Windows archive of a release older
-  than the one `-Daemon` needs holds the executable alone. The Windows build
-  needs only the Windows system DLLs. The Linux build loads glibc 2.38 or newer,
-  zlib and GMP dynamically, and the macOS build, which needs macOS 26 or newer,
-  loads only libraries macOS ships, from `/usr/lib` and
-  `/System/Library/Frameworks`. This repository's tests run the executable on
-  each of the hosted runners above.
-- `share/`: the bundled `<nix/*>` search path, resolved relative to the
+- `bin/`: the `nova-nix` executable and `nova-nix-sandbox`, the sandbox's
+  helper, which nova-nix finds beside itself. The Windows archive of a release
+  older than the one `-Daemon` needs holds the executable alone.
+- `share/`: the bundled `<nix/*>` search path, and
+  `nova-nix/develop/get-env.sh`. The search path is resolved relative to the
   executable, which is what lets an installed nova-nix build rather than only
-  evaluate, and `nova-nix/develop/get-env.sh`, the script `nova-nix develop` and
-  `print-dev-env` run to capture a derivation's build environment.
+  evaluate. `nova-nix develop` and `print-dev-env` run the script to capture a
+  derivation's build environment.
 - `libexec/`, on Linux: the shell a sandboxed build runs as `/bin/sh`.
 
-An install for every user puts the same directory in `/nix/var/nova-nix`, where
-only root can change it, or on Windows in `C:\Program Files\nova-nix`, where only
-administrators can, and its `bin/` on every user's `PATH`.
+What each build of the executable needs from the system:
+
+| Build | Needs |
+| --- | --- |
+| Windows | Only the Windows system DLLs |
+| Linux | glibc 2.38 or newer, zlib and GMP, loaded dynamically |
+| macOS | macOS 26 or newer. It loads only libraries macOS ships, from `/usr/lib` and `/System/Library/Frameworks` |
+
+This repository's tests run the executable on each of the hosted runners
+[above](#platform-support).
+
+An install for every user puts the same directory in `/nix/var/nova-nix`, or in
+`C:\Program Files\nova-nix` on Windows, and its `bin/` on every user's `PATH`.
+There only root can change it, or on Windows only administrators.
 
 ## Checksums
 
 The archive is checked against its release's `SHA256SUMS` before anything is
-unpacked, so a truncated or corrupted download, or an archive that does not
-match its release's checksum, is refused before anything changes. The checksums
-come from the same release as the archive, so this shows the download is
-intact, not who published it. The installers read the latest release's version
-once and download both files from that release. The action's `latest` can fail
-when a release is published between its two downloads; pin `version` for a
-reproducible install.
+unpacked. A truncated or corrupted download, or an archive that does not match
+its release's checksum, is refused before anything changes. The checksums come
+from the same release as the archive, so this shows the download is intact, not
+who published it.
+
+The installers read the latest release's version once and download both files
+from that release. The action's `latest` can fail when a release is published
+between its two downloads; pin `version` for a reproducible install.
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md).
-Planned work is on the [Nova roadmap](https://github.com/orgs/Novavero-AI/projects/1).
-Report security issues privately through
-[GitHub's vulnerability reporting](https://github.com/Novavero-AI/install-nova-nix/security/advisories/new),
+See [CONTRIBUTING.md](CONTRIBUTING.md). Planned work is on the [Nova
+roadmap](https://github.com/orgs/Novavero-AI/projects/1). Report security issues
+privately through [GitHub's vulnerability
+reporting](https://github.com/Novavero-AI/install-nova-nix/security/advisories/new),
 not in a public issue.
 
 ## License
