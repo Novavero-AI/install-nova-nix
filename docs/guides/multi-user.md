@@ -190,8 +190,8 @@ installer again.
 - A store that another account owns, or that upstream Nix manages.
 - In `/nix` outside the store, a link, a socket or a pipe of yours, or another
   account's entry.
-- A file in the store that sets a user or group id and is not yours.
-- A file of root's in the store with more than one name, which the first run
+- A file in `/nix` that sets a user or group id and is not yours.
+- A file of root's in `/nix` with more than one name, which the first run
   cannot tell from a hard link to a file of the system's.
 - A mount at `/nix` or inside it that another account made or can make: a FUSE
   mount, and on macOS any mount that an account other than root mounted, a disk

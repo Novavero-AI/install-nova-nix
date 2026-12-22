@@ -97,8 +97,8 @@ On Windows:
 
 A `C:\nix` that nova-nix 0.10.0.0 or earlier made itself is refused, since it
 carries the drive root's grant of modify to every signed-in user. Move it aside,
-and the installer makes a new one. One that nova-nix 0.11.0.0 or later made
-grants other users nothing, and is accepted.
+and the installer makes a new one. One that nova-nix 0.11.0.0 or later made lets
+other users change nothing, and is accepted.
 
 ### The store on another disk
 
