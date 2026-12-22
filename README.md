@@ -36,9 +36,10 @@ $ nova-nix eval --expr '1 + 2'
 
 nova-nix is installed in `~/.nova-nix`, or `%LOCALAPPDATA%\Programs\nova-nix`
 on Windows. Its `bin/` goes on `PATH` through `~/.profile`, the bash startup
-files you have, `~/.zshenv` when zsh is installed and fish's `conf.d` when fish
-is, or through your user `Path` on Windows. Ahead of it goes `~/.nix-profile/bin`,
-or `%USERPROFILE%\.nix-profile\bin` on Windows, where nova-nix's default profile
+files you have, `~/.zshenv` when zsh is installed (and `$ZDOTDIR/.zshenv` when
+that is another file) and fish's `conf.d` when fish is, or through your user
+`Path` on Windows. Ahead of it goes `~/.nix-profile/bin`, or
+`%USERPROFILE%\.nix-profile\bin` on Windows, where nova-nix's default profile
 keeps the programs of the packages added to it, so they come first on `PATH`.
 
 ### The store
@@ -58,21 +59,21 @@ needs `--store`:
   Developer Mode (Settings, For developers) or an elevated shell, and the
   installer says so when neither is on.
 
-Every run, install and uninstall alike, first checks that the store is yours.
-On Linux and macOS, `/nix` and everything in its store must be yours and
-writable by no one else, and `/nix` must not be a link. On Linux a `/nix` of
-root's that holds nothing at all is given to you; on macOS, so is the root of
-a store volume this installer recorded, when it is root's and holds only
-entries macOS makes there itself, which are left as they are. On Windows, `C:\nix` and everything
-in it must belong to you, SYSTEM or Administrators and grant no other account
-a change, whether directly or inherited from `C:\`; read and execute for
-Users is fine, and so is the right nova-nix gives its build accounts' local
-group, `nixbld`, to create entries in `C:\nix\store` and nothing else, by an
-entry on that directory alone. Where a volume is mounted at `C:\nix`, that
-holds for the folder and for the volume's root, and System Volume
-Information, which Windows keeps in every volume's root, is passed over. A
-store that is not, or whose owner cannot be read, is left
-alone, and the installer stops before changing anything. A `C:\nix` that
+An install, and an uninstall that removes the store, first checks that the store
+is yours. On Linux and macOS, `/nix` and everything in its store must be
+yours and writable by no one else, and `/nix` must not be a link. On Linux a
+`/nix` of root's that holds nothing at all is given to you; on macOS, so is the
+root of a store volume this installer recorded, when it is root's and holds only
+entries macOS makes there itself, which are left as they are. On Windows,
+`C:\nix` and everything in it must belong to you, SYSTEM or Administrators and
+grant no other account a change, whether directly or inherited from `C:\`; read
+and execute for Users is fine, and so is the right nova-nix gives its build
+accounts' local group, `nixbld`, to create entries in `C:\nix\store` and nothing
+else, by an entry on that directory alone. Where a volume is mounted at
+`C:\nix`, that holds for the folder and for the volume's root, and System Volume
+Information, which Windows keeps in every volume's root, is passed over. A store
+that is not yours, or whose owner cannot be read, is left alone, and the
+installer stops before changing anything. A `C:\nix` that
 nova-nix 0.10.0.0 or earlier made itself carries the drive root's grant of
 modify to every signed-in user, so it is refused too: move it aside, and the
 installer makes a new one. One that nova-nix 0.11.0.0 or later made grants
@@ -181,7 +182,7 @@ service:
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1))) -Daemon
 ```
 
-[Install nova-nix for every user](https://github.com/Novavero-AI/install-nova-nix/blob/main/docs/guides/multi-user.md)
+[Install nova-nix for every user](docs/guides/multi-user.md)
 covers what it sets up, upgrading, and moving from an install for one user.
 
 ### Versions and upgrades
@@ -200,7 +201,7 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero
 | --- | --- | --- |
 | `--daemon` | `-Daemon` | Installs nova-nix for every user of the machine: makes the build users, on Windows build accounts, gives the store to nova-nix's daemon, on Windows its service, and starts it now and at boot. With uninstall, removes that install. Not with the store-only flag. |
 | `--version VERSION` | `-Version VERSION` | Installs this release rather than the latest. |
-| `--from DIR` | `-From DIR` | Installs the archive in `DIR`, checked against `DIR`'s `SHA256SUMS`, rather than downloading it. |
+| `--from DIR` | `-From DIR` | Installs the archive in `DIR`, checked against `DIR`'s `SHA256SUMS`, rather than downloading it. Not with the version flag. |
 | `--store-only` | `-StoreOnly` | Sets up the store and installs nothing. |
 | `--uninstall` | `-Uninstall` | Removes nova-nix and the `PATH` entries the installer added, and on Windows its entry in Installed apps. The store stays. |
 | `--remove-store` | `-RemoveStore` | With uninstall, removes the store and what the installer set up for it, and the profiles and caches nova-nix keeps for this user. |
@@ -290,7 +291,7 @@ steps:
 
 The action installs a release on a runner, checks it against the release's
 checksums, puts nova-nix on `PATH` and sets up the store, with the same checks
-as on a machine. [Install nova-nix in GitHub Actions](https://github.com/Novavero-AI/install-nova-nix/blob/main/docs/guides/github-actions.md)
+as on a machine. [Install nova-nix in GitHub Actions](docs/guides/github-actions.md)
 covers its runners, inputs and outputs, pinning a version and building a
 package.
 
@@ -313,7 +314,7 @@ run it.
 ## What it installs
 
 The archive unpacks to a single directory holding `bin/`, `share/`, on Linux
-`libexec/`, and nova-nix's LICENSE, NOTICE and README.md. Only `bin/` goes on
+`libexec/`, and nova-nix's README, license and notices. Only `bin/` goes on
 `PATH`. On Windows the installer adds `uninstall.ps1` to that directory.
 
 - `bin/`: the `nova-nix` executable and `nova-nix-sandbox`, the sandbox's helper,
@@ -347,7 +348,7 @@ reproducible install.
 
 ## Contributing
 
-See [CONTRIBUTING.md](https://github.com/Novavero-AI/install-nova-nix/blob/main/CONTRIBUTING.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md).
 Planned work is on the [Nova roadmap](https://github.com/orgs/Novavero-AI/projects/1).
 Report security issues privately through
 [GitHub's vulnerability reporting](https://github.com/Novavero-AI/install-nova-nix/security/advisories/new),
@@ -355,5 +356,5 @@ not in a public issue.
 
 ## License
 
-[Apache-2.0](https://github.com/Novavero-AI/install-nova-nix/blob/main/LICENSE). Copyright 2026 Novavero AI Inc. and contributors; see
-[NOTICE](https://github.com/Novavero-AI/install-nova-nix/blob/main/NOTICE).
+[Apache-2.0](LICENSE). Copyright 2026 Novavero AI Inc. and contributors; see
+[NOTICE](NOTICE).
