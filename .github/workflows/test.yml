@@ -1292,9 +1292,9 @@ jobs:
       # Releases the installer accepts, whose nova-nix reports a version and
       # runs every command but its daemon as the real one does, so that the
       # installer's question to the daemon is asked by a real client. One runs
-      # the real daemon for a few seconds and then fails it, as a daemon that
-      # crashes shortly after it starts does: it listens and answers for that
-      # long, so a start that looked only for its socket and an active service
+      # the real daemon until shortly after its first client and then fails it,
+      # as a daemon that crashes soon after it starts does: it listens and
+      # answers, so a start that looked only for its socket and an active service
       # would take it for a daemon that runs. The other listens and never
       # answers, as a daemon that hangs does.
       - name: Make releases whose daemon does not stay up and does not answer
@@ -1304,9 +1304,15 @@ jobs:
           # Where root runs the real nova-nix from, under /tmp, which both
           # runners let it read.
           real=/tmp/novanix-real-release
-          # Long enough for the installer to ask the daemon a question, and
-          # short of the few seconds it then waits to see the daemon still up.
-          lifetime=3
+          # How long the daemon runs once a client has connected, and how often
+          # that is looked for, in seconds: long enough to answer the installer's
+          # question, and well short of install.sh's daemon_settle_seconds, which
+          # it then waits to see the daemon still up. Counted from the client,
+          # since how soon after its start the daemon is asked differs from run
+          # to run. The log is emptied before each start, so that it names no
+          # client of the start before.
+          lifetime=1
+          poll=0.2
           mkdir -p "${real}"
           tar -xzf "${RELEASE_DIR}/${RELEASE_ARCHIVE}" -C "${real}" --strip-components=1
           # Listens where the daemon does, and takes each connection without
@@ -1329,11 +1335,14 @@ jobs:
           case \$1 in
             --version) echo 'nova-nix 99.0.0.0' ;;
             daemon)
-              ${real}/bin/nova-nix daemon &
+              : > ${real}/daemon.log
+              ${real}/bin/nova-nix daemon 2> ${real}/daemon.log &
               daemon=\$!
+              until grep -q 'accepted connection' ${real}/daemon.log; do sleep ${poll}; done
               sleep ${lifetime}
               kill "\${daemon}"
               wait "\${daemon}" || :
+              cat ${real}/daemon.log >&2
               exit 1
               ;;
             *) exec ${real}/bin/nova-nix "\$@" ;;
