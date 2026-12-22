@@ -241,9 +241,10 @@ nova-nix's reference for
 [`daemon install`](https://novavero.ai/docs/nova-nix/cli#daemon-install) lists
 what else it refuses.
 
-Developer Mode (Settings, For developers) is not required, and without it the
-service and the accounts it builds as cannot make the symbolic links a package
-holds, so downloading or building one fails. The installer warns when it is off.
+Developer Mode (Settings, For developers) is not required. Without it the
+service still makes the symbolic links a package holds, but the accounts it
+builds as cannot, so a build whose own tool makes one fails. The installer warns
+when it is off.
 
 ### Install
 
