@@ -16,12 +16,12 @@ build runs as neither the user who asked for it nor root. On Windows,
   `--from`: root downloads the release itself, into a directory only root can
   enter, and checks the archive there.
 - Linux: systemd, SELinux not enforcing, and the shadow tools (`groupadd`,
-  `useradd`, `usermod`, `userdel` and `groupdel`) and `getent`. The daemon runs
-  as a systemd service, and the installer writes no SELinux policy for it.
-  `setfacl` and `getfacl`, from the acl package, are needed only when part of
-  `/nix` is yours, as a store an install for one user left is, or when an earlier
-  run stopped before it finished: the installer finds the ACL entries on what it
-  gives to root, clears them, and refuses without the two tools.
+  `useradd`, `usermod`, `userdel` and `groupdel`), `getent` and `sha256sum`. The
+  daemon runs as a systemd service, and the installer writes no SELinux policy
+  for it. `setfacl` and `getfacl`, from the acl package, are needed only when
+  part of `/nix` is yours, as a store an install for one user left is, or when an
+  earlier run stopped before it finished: the installer finds the ACL entries on
+  what it gives to root, clears them, and refuses without the two tools.
 - macOS: `dscl` and `dseditgroup`, which macOS ships.
 
 ## Install
@@ -100,8 +100,8 @@ trust what runs as your account.
 
 ## Coming from an install for one user
 
-An install in `~/.nova-nix` is removed first, keeping the store, and the
-installer says so:
+The installer refuses while you have an install for one user in `~/.nova-nix`.
+Remove that install, which keeps the store, then install for every user:
 
 ```sh
 curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.sh | sh -s -- --uninstall
@@ -237,7 +237,9 @@ who asked for it nor SYSTEM.
   is checked at its two directories alone, since the service's builds own what is
   below them. nova-nix makes a store that is missing.
 
-nova-nix's reference for `daemon install` lists what else it refuses.
+nova-nix's reference for
+[`daemon install`](https://novavero.ai/docs/nova-nix/cli#daemon-install) lists
+what else it refuses.
 
 Developer Mode (Settings, For developers) is not required, and without it the
 service and the accounts it builds as cannot make the symbolic links a package
@@ -277,18 +279,21 @@ Open a new terminal, and nova-nix is on its `Path`:
   in them, `nixbld1` to `nixbld32` for ordinary builds and `nixfod1` to `nixfod8`
   for fixed-output builds. They cannot log on interactively, through the network
   or through Remote Desktop.
-- **The store**, `C:\nix\store`, which the service owns. Users can read it and
-  add to it through the service, and cannot write it.
+- **The store**, `C:\nix\store`, which nova-nix hands to the service. Users can
+  read it and add to it through the service, and cannot write it.
 - **The service**, `nova-nix`, which runs as `NT SERVICE\nova-nix`, starts at boot,
   is started again if it fails, and is started now. Its messages go to the
-  Application event log under the source `nova-nix`.
+  Application event log under the source `nova-nix`. It starts a second service,
+  `nova-nix-devices`, which gives builds access to the null device and the mount
+  point manager and then stops.
 - **`%ProgramData%\nix`**, where the settings the service reads go.
 - **An entry in Installed apps**, `nova-nix (all users)`.
 
 ### Coming from an install for one user
 
-An install in `%LOCALAPPDATA%\Programs\nova-nix` is removed first, keeping the
-store:
+The installer refuses while you have an install for one user in
+`%LOCALAPPDATA%\Programs\nova-nix`. Remove that install, which keeps the store,
+then install for every user:
 
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1))) -Uninstall
@@ -305,8 +310,10 @@ service has the store.
 Run the install again. The installer stops the service, which waits for the
 builds it is running to end, for up to 100 seconds, puts the new program in its
 place, has nova-nix register the service again, and starts it. The accounts and
-the store stay as they are. Where the program cannot be replaced, the installer
-says so, leaves the previous program in place and starts the service again.
+the store stay as they are. Where the service has not stopped by then, the
+installer fails with the previous program in place; run it again once the builds
+have ended. Where the program cannot be replaced, the installer says so, leaves
+the previous program in place and starts the service again.
 
 ### Check that it runs
 
@@ -328,12 +335,12 @@ administrator, then run `Restart-Service nova-nix`.
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1))) -Daemon -Uninstall
 ```
 
-This stops and removes the service, the build accounts and the program, takes the
+This stops and removes the services, the build accounts and the program, takes the
 program's `Path` entries out of the machine `Path`, and removes the entry in
 Installed apps, whose Uninstall does the same after asking Windows for
 administrator rights. The store goes to the administrator who ran it, and
 `-RemoveStore` removes it, once the installer finds it that administrator's as
 the README's [store section](../../README.md#the-store) describes, and the
-profiles and caches nova-nix keeps for that user. `%ProgramData%\nix` stays. `-Uninstall` without `-Daemon` leaves an install
-for every user in place. A run that stops partway is finished by running it
-again.
+profiles and caches nova-nix keeps for that user. `%ProgramData%\nix` stays.
+`-Uninstall` without `-Daemon` leaves an install for every user in place. A run
+that stops partway is finished by running it again.
