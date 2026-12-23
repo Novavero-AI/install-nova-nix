@@ -30,7 +30,7 @@ GitHub's hosted runners have these.
 
 | Name | Description | Required | Default |
 | --- | --- | --- | --- |
-| `version` | The release to install, with or without a leading `v`, such as `0.14.0.0`, or `latest` for the most recent release | No | `latest` |
+| `version` | The release to install, with or without a leading `v`, such as `0.17.0.0`, or `latest` for the most recent release | No | `latest` |
 
 A `version` that is neither `latest` nor a release number fails the step
 before anything is downloaded. One that names no release, or a release
@@ -42,7 +42,7 @@ To pin a release:
 ```yaml
 - uses: Novavero-AI/install-nova-nix@v1
   with:
-    version: 0.14.0.0
+    version: 0.17.0.0
 ```
 
 `latest` is read when the step runs. The action downloads the archive and the
@@ -102,9 +102,9 @@ jobs:
 ## Build a package
 
 The package recipes are [nova-pkgs](https://github.com/Novavero-AI/nova-pkgs),
-which target Windows, so the job runs on a Windows runner. nova-nix 0.14.0.0
-and later find `<nova-pkgs>` on their default search path and substitute from
-cache.novavero.ai, so the build needs no checkout and no flag:
+which target Windows, so the job runs on a Windows runner, and need nova-nix
+0.16.0.0 or later. nova-nix finds `<nova-pkgs>` on its default search path and
+substitutes from cache.novavero.ai, so the build needs no checkout and no flag:
 
 ```yaml
 name: Build
