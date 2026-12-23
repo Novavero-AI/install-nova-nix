@@ -3085,6 +3085,19 @@ jobs:
             }
           }
 
+      # A copy whose NovaNix.Entry has no Exists fails for want of it; this
+      # installer, run next in the same session, compiles and uses its own.
+      - name: A session that ran another version of the installer runs this one
+        run: |
+          $source = Get-Content -Raw -LiteralPath install.ps1
+          $other = $source.Replace('public static bool Exists(', 'public static bool Present(')
+          if ($other -ceq $source) { throw 'install.ps1 defines no Exists to take away' }
+          $failure = $null
+          try { & ([scriptblock]::Create($other)) -StoreOnly } catch { $failure = $_.Exception.Message }
+          if ($null -eq $failure) { throw 'the other version went ahead without Exists' }
+          if ($failure -notlike "*does not contain a method named 'Exists'*") { throw "the other version failed for another reason: $failure" }
+          & ([scriptblock]::Create($source)) -StoreOnly
+
       # The release's own files install from a folder, and the same files
       # with one byte added are refused, leaving the install as it was.
       - name: A tampered archive is refused
@@ -5277,12 +5290,22 @@ jobs:
           Assert-DaemonInstalled $env:RELEASE
           if (-not (Test-Path -LiteralPath $env:RUNNER_BUILT)) { throw "$env:RUNNER_BUILT was not kept" }
 
-      # Nothing is added twice, and what was there stays.
-      - name: Running it again leaves one of everything
+      # A copy whose NovaNix.ProgramTree has no SetOwner stops for want of it
+      # before it changes anything; this installer, run next in the same session,
+      # compiles and uses its own. Nothing is added twice, and what was there
+      # stays.
+      - name: Running it again, in a session that ran another version, leaves one of everything
         run: |
           . $env:HELPERS
           $accounts = @(net localgroup nixbld) + @(net localgroup nixfod)
-          & ([scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))) -Daemon -From $env:RELEASE_DIR
+          $source = Get-Content -Raw -LiteralPath install.ps1
+          $other = $source.Replace('public static void SetOwner(', 'public static void GiveOwner(')
+          if ($other -ceq $source) { throw 'install.ps1 defines no SetOwner to take away' }
+          $failure = $null
+          try { & ([scriptblock]::Create($other)) -Daemon -From $env:RELEASE_DIR } catch { $failure = $_.Exception.Message }
+          if ($null -eq $failure) { throw 'the other version went ahead without SetOwner' }
+          if ($failure -notlike "*does not contain a method named 'SetOwner'*") { throw "the other version failed for another reason: $failure" }
+          & ([scriptblock]::Create($source)) -Daemon -From $env:RELEASE_DIR
           $after = @(net localgroup nixbld) + @(net localgroup nixfod)
           if (Compare-Object $accounts $after) { throw 'the build accounts changed' }
           Assert-DaemonInstalled $env:RELEASE
