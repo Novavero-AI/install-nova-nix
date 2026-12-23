@@ -217,6 +217,31 @@ function Test-Link([System.IO.FileSystemInfo]$Item) {
     return [bool]($Item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
 }
 
+# The namespace for types compiled from a source, named for its text: Add-Type
+# refuses a second definition of a name the session holds. .NET's hash, not
+# Get-FileHash, as this runs before Initialize-ModulePath.
+function Get-NativeNamespace([string]$Source) {
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $digest = $sha256.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Source))
+    } finally {
+        $sha256.Dispose()
+    }
+    return 'NovaNix.Source' + [System.BitConverter]::ToString($digest).Replace('-', '')
+}
+
+# The type of the given name in a source that declares it in the namespace
+# NovaNix, compiled inside the source's own namespace the first time it is
+# asked for.
+function Import-NativeType([string]$Name, [string]$Source, [string]$Namespace = (Get-NativeNamespace $Source)) {
+    $type = "$Namespace.NovaNix.$Name" -as [type]
+    if ($null -eq $type) {
+        Add-Type -TypeDefinition "namespace $Namespace`n{`n$Source`n}"
+        $type = [type]"$Namespace.NovaNix.$Name"
+    }
+    return $type
+}
+
 # ---------------------------------------------------------------------------
 # The machine
 # ---------------------------------------------------------------------------
@@ -226,28 +251,36 @@ function Test-Link([System.IO.FileSystemInfo]$Item) {
 # emulation of an x86 or x64 processor instead. A Windows without the function
 # is older than any 64-bit one on Arm, and has no type to give.
 function Get-NativeMachine {
-    if (-not ('NovaNix.Processor' -as [type])) {
-        Add-Type -Namespace NovaNix -Name Processor -MemberDefinition @'
-[DllImport("kernel32.dll")]
-private static extern IntPtr GetCurrentProcess();
+    $source = @'
+using System;
+using System.Runtime.InteropServices;
 
-[DllImport("kernel32.dll", SetLastError = true)]
-private static extern bool IsWow64Process2(IntPtr process, out ushort emulated, out ushort native);
-
-public static int NativeMachine()
+namespace NovaNix
 {
-    ushort emulated;
-    ushort native;
-    if (!IsWow64Process2(GetCurrentProcess(), out emulated, out native))
+    public static class Processor
     {
-        throw new InvalidOperationException("Windows did not give this machine's processor: error " + Marshal.GetLastWin32Error());
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GetCurrentProcess();
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool IsWow64Process2(IntPtr process, out ushort emulated, out ushort native);
+
+        public static int NativeMachine()
+        {
+            ushort emulated;
+            ushort native;
+            if (!IsWow64Process2(GetCurrentProcess(), out emulated, out native))
+            {
+                throw new InvalidOperationException("Windows did not give this machine's processor: error " + Marshal.GetLastWin32Error());
+            }
+            return native;
+        }
     }
-    return native;
 }
 '@
-    }
+    $native = Import-NativeType -Name Processor -Source $source
     try {
-        return [NovaNix.Processor]::NativeMachine()
+        return $native::NativeMachine()
     } catch [System.EntryPointNotFoundException] {
         return $null
     }
@@ -938,18 +971,20 @@ namespace NovaNix
 }
 '@
 
+# Named once, since the store's check and a removal ask for the type at every
+# entry.
+$NovaNixEntryNamespace = Get-NativeNamespace $NovaNixEntrySource
+
 function Import-EntryNative {
-    if (-not ('NovaNix.Entry' -as [type])) {
-        Add-Type -TypeDefinition $NovaNixEntrySource
-    }
+    return Import-NativeType -Name Entry -Source $NovaNixEntrySource -Namespace $NovaNixEntryNamespace
 }
 
 # The attribute bits of the entry at a path itself, a link not followed, as
 # the number Windows keeps: some bits it sets, such as those OneDrive and
 # attrib +P use, System.IO.FileAttributes does not define.
 function Get-EntryAttribute([string]$Path) {
-    Import-EntryNative
-    return [NovaNix.Entry]::Attributes($Path)
+    $native = Import-EntryNative
+    return $native::Attributes($Path)
 }
 
 # Runs an action that removes or moves an entry through NovaNix.Entry, and
@@ -990,7 +1025,7 @@ function Invoke-PastLock([scriptblock]$Action) {
 # the checks before it have shown no other account can change, or the fetch
 # cache in this user's cache folder, so only this user or an administrator
 # could make that swap, unless this user has shared that folder. An entry that
-# something else may change is removed with [NovaNix.Entry]::Remove instead,
+# something else may change is removed with NovaNix.Entry's Remove instead,
 # which takes that entry and nothing below it.
 #
 # The entries in Last go after everything else in their folder, in the order
@@ -1011,7 +1046,8 @@ function Remove-Tree {
     if (-not $PSCmdlet.ShouldProcess($Path, 'Remove')) {
         return
     }
-    $attributes = Get-EntryAttribute $Path
+    $native = Import-EntryNative
+    $attributes = $native::Attributes($Path)
     if (($attributes -band $FileAttributeDirectory) -and -not ($attributes -band $FileAttributeReparsePoint)) {
         $children = [System.IO.Directory]::GetFileSystemEntries($Path)
         if ($Last.Count -gt 0) {
@@ -1024,7 +1060,7 @@ function Remove-Tree {
             & $OnEmptied
         }
     }
-    Invoke-PastLock { [NovaNix.Entry]::Remove($Path) }
+    Invoke-PastLock { $native::Remove($Path) }
 }
 
 # The entries of a folder in the order they are removed: those that hold none of
@@ -1175,15 +1211,15 @@ function Move-OutOfInstall {
 # file by file, and a move stopped partway would leave part of an install in
 # each place.
 function Move-Install([string]$Staged) {
-    Import-EntryNative
+    $native = Import-EntryNative
     $previous = $null
     if (Test-Path -LiteralPath $NovaNixRoot) {
         $previous = "$NovaNixRoot.previous-" + [guid]::NewGuid().ToString('N')
-        Invoke-PastLock { [NovaNix.Entry]::Move($NovaNixRoot, $previous) }
+        Invoke-PastLock { $native::Move($NovaNixRoot, $previous) }
     }
     $moved = $false
     try {
-        Invoke-PastLock { [NovaNix.Entry]::Move($Staged, $NovaNixRoot) }
+        Invoke-PastLock { $native::Move($Staged, $NovaNixRoot) }
         $moved = $true
     } finally {
         if ($null -ne $previous) {
@@ -1207,7 +1243,8 @@ function Restore-PreviousInstall([string]$Previous, [bool]$Moved) {
         return
     }
     try {
-        Invoke-PastLock { [NovaNix.Entry]::Move($Previous, $NovaNixRoot) }
+        $native = Import-EntryNative
+        Invoke-PastLock { $native::Move($Previous, $NovaNixRoot) }
         Write-Step "Put the previous install back in $NovaNixRoot"
     } catch {
         Write-Warning "the previous install is in $Previous; move it back to $NovaNixRoot"
@@ -1278,21 +1315,29 @@ function Read-Path([string]$Scope) {
 # window that misses the message keeps the old Path, which is no failure of the
 # install, so the answers are not read.
 function Send-SettingChange {
-    if (-not ('NovaNix.Settings' -as [type])) {
-        Add-Type -Namespace NovaNix -Name Settings -MemberDefinition @'
-[DllImport("user32.dll", CharSet = CharSet.Unicode)]
-private static extern IntPtr SendMessageTimeout(
-    IntPtr window, uint message, UIntPtr wordParameter, string area,
-    uint flags, uint timeoutMs, out UIntPtr answer);
+    $source = @'
+using System;
+using System.Runtime.InteropServices;
 
-public static void Broadcast(IntPtr window, uint message, string area, uint flags, uint timeoutMs)
+namespace NovaNix
 {
-    UIntPtr answer;
-    SendMessageTimeout(window, message, UIntPtr.Zero, area, flags, timeoutMs, out answer);
+    public static class Settings
+    {
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr SendMessageTimeout(
+            IntPtr window, uint message, UIntPtr wordParameter, string area,
+            uint flags, uint timeoutMs, out UIntPtr answer);
+
+        public static void Broadcast(IntPtr window, uint message, string area, uint flags, uint timeoutMs)
+        {
+            UIntPtr answer;
+            SendMessageTimeout(window, message, UIntPtr.Zero, area, flags, timeoutMs, out answer);
+        }
+    }
 }
 '@
-    }
-    [NovaNix.Settings]::Broadcast($HwndBroadcast, $WmSettingChange, 'Environment', $SmtoAbortIfHung, $SettingChangeTimeoutMs)
+    $native = Import-NativeType -Name Settings -Source $source
+    $native::Broadcast($HwndBroadcast, $WmSettingChange, 'Environment', $SmtoAbortIfHung, $SettingChangeTimeoutMs)
 }
 
 function Write-Path([string]$Scope, [string]$Value) {
@@ -1436,13 +1481,13 @@ function Get-TrustedSid([switch]$Service) {
 # nixfod too, and where there is a group, the capability of the builds'
 # containers. Only a store that the service keeps grants the last two.
 function Get-BuilderSid([switch]$Service) {
-    Import-EntryNative
+    $native = Import-EntryNative
     $groups = @($NovaNixBuildersGroup)
     if ($Service) {
         $groups += $NovaNixFixedOutputGroup
     }
     $sids = @(foreach ($group in $groups) {
-            $bytes = [NovaNix.Entry]::LocalGroupSid($group)
+            $bytes = $native::LocalGroupSid($group)
             if ($null -ne $bytes) {
                 [System.Security.Principal.SecurityIdentifier]::new($bytes, 0).Value
             }
@@ -1467,13 +1512,13 @@ function Get-WriteRight {
 # through the same handle; it is read for C:\nix alone, the one entry that may
 # be one.
 function Read-EntrySecurity([string]$Path, [switch]$Mount) {
-    Import-EntryNative
+    $native = Import-EntryNative
     $attributes = [uint32]0
     $volume = $null
     if ($Mount) {
-        $bytes = [NovaNix.Entry]::ReadMount($Path, [ref]$attributes, [ref]$volume)
+        $bytes = $native::ReadMount($Path, [ref]$attributes, [ref]$volume)
     } else {
-        $bytes = [NovaNix.Entry]::Read($Path, [ref]$attributes)
+        $bytes = $native::Read($Path, [ref]$attributes)
     }
     return [pscustomobject]@{
         Attributes = $attributes
@@ -1559,8 +1604,9 @@ function Assert-StoreRoot([switch]$Service) {
 # checked after the store's owners and access lists, so that a refusal comes
 # in the order the README's steps put each right.
 function Assert-StoreVolumeAlone {
+    $native = Import-EntryNative
     foreach ($root in @(Get-StoreRoot | Where-Object { $_.Part -eq 'Volume' })) {
-        $others = @([NovaNix.Entry]::VolumePaths($root.Path) | Where-Object { $_ -ne "$NovaNixStoreRoot\" })
+        $others = @($native::VolumePaths($root.Path) | Where-Object { $_ -ne "$NovaNixStoreRoot\" })
         if ($others.Count -gt 0) {
             throw "the volume mounted at $NovaNixStoreRoot is also at $($others -join ', '), so the store would have more than one path; take those away (Remove-PartitionAccessPath), then run this again"
         }
@@ -1576,8 +1622,8 @@ function Test-VolumeSystemEntry([string]$Path) {
     if ([System.IO.Path]::GetFileName($Path) -ne 'System Volume Information') {
         return $false
     }
-    Import-EntryNative
-    $attributes = [NovaNix.Entry]::ListedAttributes($Path)
+    $native = Import-EntryNative
+    $attributes = $native::ListedAttributes($Path)
     return [bool]($attributes -band $FileAttributeDirectory) -and -not ($attributes -band $FileAttributeReparsePoint)
 }
 
@@ -1635,7 +1681,8 @@ function Assert-StoreTree([switch]$Service, [switch]$Shallow) {
     }
     $inside = Get-StoreAdvice $(if ($mounted) { 'Volume' } else { 'Directory' })
     if ($Shallow) {
-        if ([NovaNix.Entry]::Exists($NovaNixStore)) {
+        $native = Import-EntryNative
+        if ($native::Exists($NovaNixStore)) {
             Assert-StoreEntry -Path $NovaNixStore -Entry (Read-EntrySecurity $NovaNixStore) -Trusted $trusted -Writes $writes -Builders $builders -Advice $inside
         }
         return
@@ -1661,9 +1708,9 @@ function Assert-StoreTree([switch]$Service, [switch]$Shallow) {
 # they are as well the service's, changing nothing, and with -Shallow by
 # C:\nix and the store's directory alone.
 function Assert-StoreOwned([switch]$Service, [switch]$Shallow) {
-    Import-EntryNative
+    $native = Import-EntryNative
     Assert-StoreRoot -Service:$Service
-    if ([NovaNix.Entry]::Exists($NovaNixStore)) {
+    if ($native::Exists($NovaNixStore)) {
         Assert-StoreDirectory $NovaNixStore -Service:$Service
     }
     Assert-StoreTree -Service:$Service -Shallow:$Shallow
@@ -1706,10 +1753,10 @@ function Initialize-ProtectedDirectory {
 # Writes the DACL of a descriptor to a directory as a protected one, through a
 # handle that refuses a path that is not a directory of its own.
 function Protect-Directory([string]$Path, [System.Security.AccessControl.RawSecurityDescriptor]$Descriptor) {
-    Import-EntryNative
+    $native = Import-EntryNative
     $dacl = [byte[]]::new($Descriptor.DiscretionaryAcl.BinaryLength)
     $Descriptor.DiscretionaryAcl.GetBinaryForm($dacl, 0)
-    [NovaNix.Entry]::ProtectDirectory($Path, $dacl)
+    $native::ProtectDirectory($Path, $dacl)
 }
 
 # Writes the protected DACL to C:\nix, which its children then inherit,
@@ -1717,10 +1764,10 @@ function Protect-Directory([string]$Path, [System.Security.AccessControl.RawSecu
 # or where a volume is mounted at C:\nix, to the volume's root and to the
 # folder itself.
 function Protect-StoreRoot([psobject[]]$Roots) {
-    Import-EntryNative
+    $native = Import-EntryNative
     $binary = (Get-StoreSecurity).GetSecurityDescriptorBinaryForm()
     if ($Roots.Count -gt 1) {
-        [NovaNix.Entry]::ProtectMountedVolume($NovaNixStoreRoot, $Roots[1].Path, $binary)
+        $native::ProtectMountedVolume($NovaNixStoreRoot, $Roots[1].Path, $binary)
         return
     }
     Protect-Directory -Path $NovaNixStoreRoot -Descriptor ([System.Security.AccessControl.RawSecurityDescriptor]::new($binary, 0))
@@ -1784,8 +1831,8 @@ function Test-EntryAcl([string]$Path) {
 #     this user's is refused without being changed, and again after, so a
 #     refusal holds on every run.
 function Install-Store {
-    Import-EntryNative
-    if (-not [NovaNix.Entry]::Exists($NovaNixStoreRoot)) {
+    $native = Import-EntryNative
+    if (-not $native::Exists($NovaNixStoreRoot)) {
         Write-Step "Creating $NovaNixStoreRoot for the store, writable only by you, SYSTEM and Administrators"
         Initialize-ProtectedDirectory -Path $NovaNixStoreRoot -Security (Get-StoreSecurity)
         Assert-StoreOwned
@@ -1815,8 +1862,8 @@ function Install-Store {
 # it, so both must be shown to be this user's first: a link would be removed
 # while what it leads to is kept, and another account's store is theirs.
 function Assert-ExistingStoreOwned([switch]$Service, [switch]$Shallow) {
-    Import-EntryNative
-    if ([NovaNix.Entry]::Exists($NovaNixStoreRoot)) {
+    $native = Import-EntryNative
+    if ($native::Exists($NovaNixStoreRoot)) {
         Assert-StoreOwned -Service:$Service -Shallow:$Shallow
     }
 }
@@ -1941,9 +1988,9 @@ function Get-NovaNixHomeFolder {
 # $false, or $null where Windows cannot open the path for any reason but that
 # nothing is there, such as a drive with no media or a share it cannot reach.
 function Get-EntryPresence([string]$Path) {
-    Import-EntryNative
+    $native = Import-EntryNative
     try {
-        return [NovaNix.Entry]::Exists($Path)
+        return $native::Exists($Path)
     } catch [System.InvalidOperationException] {
         return $null
     }
@@ -1952,9 +1999,9 @@ function Get-EntryPresence([string]$Path) {
 # Whether a path is a link. A path that is not there, or that Windows cannot
 # open, is not.
 function Test-LinkEntry([string]$Path) {
-    Import-EntryNative
+    $native = Import-EntryNative
     try {
-        return [NovaNix.Entry]::Exists($Path) -and
+        return $native::Exists($Path) -and
             [bool]((Get-EntryAttribute $Path) -band $FileAttributeReparsePoint)
     } catch [System.InvalidOperationException] {
         return $false
@@ -1991,11 +2038,11 @@ function Get-LinkNextHop([string]$Link) {
 # $NovaNixMaxLinkHops links, for an entry on it that Windows cannot open for any
 # reason but that it is not there, and for a link whose next hop is $null.
 function Get-LinkChainEnd([string]$Path) {
-    Import-EntryNative
+    $native = Import-EntryNative
     $current = $Path
     for ($hop = 0; $hop -le $NovaNixMaxLinkHops; $hop++) {
         try {
-            $isLink = [NovaNix.Entry]::Exists($current) -and
+            $isLink = $native::Exists($current) -and
                 [bool]((Get-EntryAttribute $current) -band $FileAttributeReparsePoint)
         } catch [System.InvalidOperationException] {
             return $null
@@ -2041,7 +2088,7 @@ function Remove-LinkIntoStore {
     if (-not $PSCmdlet.ShouldProcess(($Path -join ', '), 'Remove')) {
         return
     }
-    Import-EntryNative
+    $native = Import-EntryNative
     $leading = @($Path | Where-Object { Test-LinkIntoStore $_ })
     foreach ($candidate in $Path) {
         # Left and named unless it is known to be gone.
@@ -2050,11 +2097,11 @@ function Remove-LinkIntoStore {
         }
     }
     foreach ($link in $leading) {
-        [NovaNix.Entry]::Remove($link)
+        $native::Remove($link)
         Write-Step "Removed $link"
         $lock = "$link.lock"
         if ([System.IO.File]::Exists($lock)) {
-            [NovaNix.Entry]::Remove($lock)
+            $native::Remove($lock)
             Write-Step "Removed $lock"
         }
     }
@@ -2089,13 +2136,13 @@ function Remove-EmptyDirectory {
     if (-not $PSCmdlet.ShouldProcess($Path, 'Remove')) {
         return
     }
-    Import-EntryNative
+    $native = Import-EntryNative
     $folder = [System.IO.DirectoryInfo]::new($Path)
     if (-not $folder.Exists -or (Test-Link $folder)) {
         return
     }
     if ([System.IO.Directory]::GetFileSystemEntries($folder.FullName).Count -eq 0) {
-        [NovaNix.Entry]::Remove($folder.FullName)
+        $native::Remove($folder.FullName)
         Write-Step "Removed $Path"
     } else {
         Write-Step "Left $Path in place: it holds more than nova-nix keeps there"
@@ -2107,7 +2154,6 @@ function Remove-EmptyDirectory {
 # profile's, in the home folder and in the state folder, and each link in the
 # profiles folder, which is not entered when it is itself a link.
 function Uninstall-NovaNixState {
-    Import-EntryNative
     $cache = Get-NovaNixCacheFolder
     if (-not $cache) {
         Write-Step "Left nova-nix's fetch cache in place: where it keeps it is not a path on a drive"
@@ -2481,13 +2527,13 @@ function Install-NovaNix([string]$Version, [string]$From) {
 # Removes the store, C:\nix once nothing else is in it, and what nova-nix keeps
 # for this user.
 function Uninstall-NovaNixStore {
-    Import-EntryNative
-    if ([NovaNix.Entry]::Exists($NovaNixStore)) {
+    $native = Import-EntryNative
+    if ($native::Exists($NovaNixStore)) {
         Remove-Tree -Path $NovaNixStore
         Write-Step "Removed $NovaNixStore"
     }
-    if ([NovaNix.Entry]::Exists($NovaNixStoreRoot)) {
-        if ($null -ne [NovaNix.Entry]::MountedVolume($NovaNixStoreRoot)) {
+    if ($native::Exists($NovaNixStoreRoot)) {
+        if ($null -ne $native::MountedVolume($NovaNixStoreRoot)) {
             Write-Step "Left $NovaNixStoreRoot in place: a volume is mounted there, which stays mounted"
         } elseif ([System.IO.Directory]::GetFileSystemEntries($NovaNixStoreRoot).Count -eq 0) {
             Remove-Tree -Path $NovaNixStoreRoot
@@ -2650,8 +2696,8 @@ function Test-ServiceProgram([string]$Registered) {
     if ($Registered.Equals($ours, [System.StringComparison]::OrdinalIgnoreCase)) {
         return $true
     }
-    Import-ProgramNative
-    return [NovaNix.ProgramTree]::SameFile($Registered, $ours)
+    $native = Import-ProgramNative
+    return $native::SameFile($Registered, $ours)
 }
 
 # Refuses a service of the name that is not this install's, which another
@@ -2674,8 +2720,8 @@ function Assert-ServiceRegistration {
 # Whether the store has been handed to the service, which shows in the access
 # list of C:\nix naming it.
 function Test-StoreHandedOver {
-    Import-EntryNative
-    if (-not [NovaNix.Entry]::Exists($NovaNixStoreRoot)) {
+    $native = Import-EntryNative
+    if (-not $native::Exists($NovaNixStoreRoot)) {
         return $false
     }
     $service = (Get-ServiceSid $NovaNixServiceName).Value
@@ -2705,12 +2751,12 @@ function Test-StoreHandedOver {
 # takes a store on a mounted volume is nova-nix's own check, which its dry run
 # makes before anything changes.
 function Assert-DaemonStore {
-    Import-EntryNative
-    if (-not [NovaNix.Entry]::Exists($NovaNixStoreRoot)) {
+    $native = Import-EntryNative
+    if (-not $native::Exists($NovaNixStoreRoot)) {
         return
     }
     Assert-StoreOwned -Service -Shallow:(Test-StoreHandedOver)
-    $mounted = $null -ne [NovaNix.Entry]::MountedVolume($NovaNixStoreRoot)
+    $mounted = $null -ne $native::MountedVolume($NovaNixStoreRoot)
     foreach ($path in [System.IO.Directory]::GetFileSystemEntries($NovaNixStoreRoot)) {
         if ($mounted -and (Test-VolumeSystemEntry $path)) {
             continue
@@ -2778,9 +2824,8 @@ function Assert-NoDaemonInstall {
 # into it, can be owned by that administrator's own account, which nova-nix
 # refuses as an owner of the program, and which could change the list of what it
 # owns. The owner is written through a handle that does not follow a link, so
-# one in the tree is changed itself. It is a type of its own, since a session
-# that has run another copy of this script has NovaNix.Entry loaded already, and
-# Add-Type cannot replace it.
+# one in the tree is changed itself. It is a type of its own, so that only a run
+# for an install for every user compiles it.
 
 $NovaNixProgramSource = @'
 using System;
@@ -2908,9 +2953,7 @@ namespace NovaNix
 '@
 
 function Import-ProgramNative {
-    if (-not ('NovaNix.ProgramTree' -as [type])) {
-        Add-Type -TypeDefinition $NovaNixProgramSource
-    }
+    return Import-NativeType -Name ProgramTree -Source $NovaNixProgramSource
 }
 
 # The owner and protected list a folder of the program is made with: the
@@ -2923,11 +2966,11 @@ function Get-ProgramSecurity {
 
 # Makes Administrators the owner of the unpacked program, every node of it.
 function Protect-ProgramTree([string]$Path) {
-    Import-ProgramNative
+    $native = Import-ProgramNative
     $administrators = (Get-StoreIdentity).Administrators
     $sid = [byte[]]::new($administrators.BinaryLength)
     $administrators.GetBinaryForm($sid, 0)
-    [NovaNix.ProgramTree]::SetOwner($Path, $sid)
+    $native::SetOwner($Path, $sid)
 }
 
 # Writes the program's list, protected, to its folder once it is in place. The
