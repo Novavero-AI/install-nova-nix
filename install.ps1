@@ -1380,9 +1380,9 @@ function Remove-PathEntry {
 # write its own directory's DACL with no privilege, which Set-Acl, writing
 # every section it can, does not manage for a protected directory.
 #
-# Every run, install and uninstall alike, establishes before it changes
-# anything that the store is this user's: C:\nix and everything below it is
-# owned by this user, SYSTEM or Administrators, and no entry grants another
+# An install, and an uninstall that removes the store, establishes before it
+# changes anything that the store is this user's: C:\nix and everything below
+# it is owned by this user, SYSTEM or Administrators, and no entry grants another
 # account a change, inherited grants included, so a C:\nix that still
 # carries the drive root's is refused. Anything else, including an entry
 # whose owner cannot be read, is refused with nothing changed, on this run
@@ -3026,11 +3026,11 @@ function Invoke-NovaNixCommand([string]$Executable, [string[]]$Arguments) {
     }
 }
 
-# Warns about Developer Mode, which the service and its builds need to make
-# symbolic links: they are not elevated, whatever this shell is.
+# Warns when Developer Mode is off: the accounts the service builds as need it
+# to make symbolic links, which the service itself makes without it.
 function Write-DaemonSymlinkWarning {
     if (-not (Test-DeveloperMode)) {
-        Write-Warning 'nova-nix makes symbolic links, which the service and the accounts it builds as may make only in Developer Mode. Turn on Developer Mode in Settings, under For developers, or downloading or building a path that holds a link fails.'
+        Write-Warning 'The accounts nova-nix builds as may make symbolic links only in Developer Mode. Turn on Developer Mode in Settings, under For developers, or a build whose own tool makes a symbolic link fails.'
     }
 }
 
