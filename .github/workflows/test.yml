@@ -1309,8 +1309,9 @@ jobs:
           # question, and well short of install.sh's daemon_settle_seconds, which
           # it then waits to see the daemon still up. Counted from the client,
           # since how soon after its start the daemon is asked differs from run
-          # to run. The log is emptied before each start, so that it names no
-          # client of the start before.
+          # to run. It is killed as a crash ends it, since a daemon asked to stop
+          # takes a time of its own to. The log is emptied before each start, so
+          # that it names no client of the start before.
           lifetime=1
           poll=0.2
           mkdir -p "${real}"
@@ -1339,9 +1340,11 @@ jobs:
               ${real}/bin/nova-nix daemon 2> ${real}/daemon.log &
               daemon=\$!
               until grep -q 'accepted connection' ${real}/daemon.log; do sleep ${poll}; done
+              echo "\$(date +%T) the stand-in saw a client" >&2
               sleep ${lifetime}
-              kill "\${daemon}"
+              kill -KILL "\${daemon}"
               wait "\${daemon}" || :
+              echo "\$(date +%T) the stand-in's daemon is gone" >&2
               cat ${real}/daemon.log >&2
               exit 1
               ;;
