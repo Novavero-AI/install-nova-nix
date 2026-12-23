@@ -638,9 +638,9 @@ remove_line() {
 # Whose the store is
 # ---------------------------------------------------------------------------
 #
-# Every run, install and uninstall alike, establishes before it changes
-# anything that the store is this user's: the directory holding it is this
-# user's, or root's while it holds no store yet, which this user may then
+# An install, and an uninstall that removes the store, establishes before it
+# changes anything that the store is this user's: the directory holding it is
+# this user's, or root's while it holds no store yet, which this user may then
 # claim, and that directory and everything in its store can be changed by
 # no other account. Anything else, including anything whose owner cannot be
 # read, is refused with nothing changed, on this run and on every run after.
