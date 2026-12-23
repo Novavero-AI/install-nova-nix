@@ -4309,12 +4309,13 @@ jobs:
             --trusted-key cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ= 2> $log |
             Select-Object -Last 1
           if ($LASTEXITCODE -ne 0) { Get-Content -LiteralPath $log; Write-Error "nova-nix build of GNU Hello failed with exit code $LASTEXITCODE"; exit 1 }
-          # nova-nix tells how it realised each path on a line of its own: two
-          # spaces, the tag ([subst] or [build]), two spaces and the name.
+          # nova-nix writes a "copying path" line for each path a cache gives,
+          # and for each it builds a "building" line or, up to 0.18, one with
+          # a [build] tag.
           $lines = @(Get-Content -LiteralPath $log)
-          $built = @($lines | Where-Object { $_ -match '\A  \[build\]  ' })
+          $built = @($lines | Where-Object { $_ -match "\A(  \[build\]  |building ')" })
           if ($built.Count -ne 0) { Write-Error "GNU Hello's closure was built, not substituted: $($built -join '; ')"; exit 1 }
-          if (@($lines | Where-Object { $_ -match '\A  \[subst\]  hello\r?\z' }).Count -ne 1) { Write-Error "GNU Hello was not substituted: $($lines -join '; ')"; exit 1 }
+          if (@($lines | Where-Object { $_ -match "\Acopying path '/nix/store/[0-9a-df-np-sv-z]{32}-hello' from '.+'\.\.\.\r?\z" }).Count -ne 1) { Write-Error "GNU Hello was not substituted: $($lines -join '; ')"; exit 1 }
           $got = (& (Join-Path $hello 'bin\hello.exe')) -join "`n"
           if ($LASTEXITCODE -ne 0) { Write-Error "hello failed with exit code $LASTEXITCODE"; exit 1 }
           if ($got -cne 'Hello, world!') { Write-Error "hello printed '$got'"; exit 1 }
