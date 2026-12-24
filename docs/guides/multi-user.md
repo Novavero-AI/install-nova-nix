@@ -339,6 +339,10 @@ service still makes the symbolic links a package holds, but the accounts it
 builds as cannot, so a build whose own tool makes one fails. The installer warns
 when it is off.
 
+The installer turns on Windows' long path setting, without which a build whose
+own files have paths of 260 characters or more fails, and says so. The setting is
+the whole machine's, so removing nova-nix leaves it on.
+
 ### Install
 
 ```powershell
