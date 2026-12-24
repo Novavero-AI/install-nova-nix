@@ -2933,6 +2933,23 @@ jobs:
             & ([scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))) -Version $env:VERSION
           }
 
+      # Off, as on a new machine, it is named with a command that turns it on, and
+      # on, it is not named. The runner's image has it on.
+      - name: Windows' long path setting is named while it is off
+        run: |
+          $key = 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem'
+          $installer = [scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))
+          function Get-Named { & $installer -StoreOnly 3>&1 | ForEach-Object { "$_" } | Where-Object { $_ -like '*long path setting is off*' } }
+          Set-ItemProperty -LiteralPath $key -Name LongPathsEnabled -Value 0 -Type DWord
+          $named = @(Get-Named)
+          if ($named.Count -ne 1) { throw "off, it was named $($named.Count) times" }
+          $command = $named[0].Substring($named[0].IndexOf('New-ItemProperty'))
+          Write-Host $command
+          [void](Invoke-Expression $command)
+          if ((Get-ItemProperty -LiteralPath $key).LongPathsEnabled -ne 1) { throw 'the command it gave did not turn it on' }
+          $named = @(Get-Named)
+          if ($named.Count -ne 0) { throw "on, it was named: $named" }
+
       - name: A new terminal runs ${{ env.RELEASE }}
         shell: pwsh
         run: |
@@ -4948,6 +4965,9 @@ jobs:
             if ((Get-RuleSid $StoreRoot) -notcontains $ServiceSid) { throw "$StoreRoot does not name the service" }
             Write-Host "ok    the service runs as its virtual account, which $StoreRoot names, with its accounts and groups"
 
+            if ((Get-ItemProperty -LiteralPath HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem).LongPathsEnabled -ne 1) { throw "Windows' long path setting is off" }
+            Write-Host "ok    Windows' long path setting is on"
+
             Assert-ProgramTree
             if ((& $Exe --version) -cne "nova-nix $Release") { throw "the program is not $Release" }
 
@@ -5089,6 +5109,10 @@ jobs:
           function Get-WindowsBuild { return 17762 }
           Invoke-NovaNixInstaller -Daemon -Uninstall
           Assert-NothingInstalled $env:MACHINE_PATH
+
+      # As on a new machine; the runner's image has it on.
+      - name: Turn Windows' long path setting off
+        run: Set-ItemProperty -LiteralPath HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem -Name LongPathsEnabled -Value 0 -Type DWord
 
       - name: Install ${{ env.FLOOR }} for every user
         run: |

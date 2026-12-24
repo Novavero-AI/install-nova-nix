@@ -63,8 +63,10 @@ needs `--store`:
   installer does. The volume is not encrypted, even when FileVault is on.
 - **Windows**: `C:\nix`, created so that only you, SYSTEM and Administrators
   can change it. nova-nix makes symbolic links, which Windows allows only in
-  Developer Mode (Settings, For developers) or an elevated shell. The installer
-  says so when neither is on.
+  Developer Mode (Settings, For developers) or an elevated shell. A build whose
+  own files have paths of 260 characters or more needs Windows' long path
+  setting, which is off on a new machine. The installer says what is missing, and
+  gives the command for the long path setting.
 
 Where upstream Nix already manages `/nix/store`, the installer leaves it alone,
 and nova-nix needs a store of its own through `--store`.

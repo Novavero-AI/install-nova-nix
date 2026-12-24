@@ -20,7 +20,8 @@ bin directory of nova-nix's default profile ahead of it. Then nova-nix daemon
 install makes the build accounts, hands the store in C:\nix to nova-nix's Windows
 service and registers the service, which this script starts. nova-nix is listed
 in Windows' installed apps for every user, whose Uninstall asks for administrator
-rights.
+rights. It turns on Windows' long path setting, which it leaves on when it is
+removed.
 
 Runs in Windows PowerShell 5.1 and PowerShell 7.
 
@@ -193,6 +194,12 @@ $NovaNixStoreCapability = 'S-1-15-3-1024-3078285395-60709427-1723996929-10684804
 # is made below to reading, so owning a node is no way to change its list. The
 # entries are inherited by what is made below.
 $NovaNixProgramSddl = 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;OICIIO;0x1200a9;;;OW)'
+
+# Where Windows keeps whether a program that asks for it may use paths of 260
+# characters and more, which a group policy sets too. It is off unless someone
+# turned it on, and a program reads it once, as it runs.
+$LongPathKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem'
+$LongPathName = 'LongPathsEnabled'
 
 # What a broadcast that the environment changed is made of: to every top-level
 # window (HWND_BROADCAST), the message WM_SETTINGCHANGE, sent so that a window
@@ -1893,6 +1900,19 @@ function Write-SymlinkWarning {
     }
 }
 
+function Test-LongPathEnabled {
+    $setting = Get-ItemProperty -LiteralPath $LongPathKey -Name $LongPathName -ErrorAction SilentlyContinue
+    return ($null -ne $setting) -and ($setting.$LongPathName -eq 1)
+}
+
+# nova-nix itself reaches a path of any length. The programs a build runs do
+# only with the setting on.
+function Write-LongPathWarning {
+    if (-not (Test-LongPathEnabled)) {
+        Write-Warning "Windows' long path setting is off, so a build whose own files have paths of 260 characters or more fails. To turn it on, run this in an elevated PowerShell: New-ItemProperty '$LongPathKey' $LongPathName -Value 1 -PropertyType DWord -Force"
+    }
+}
+
 # ---------------------------------------------------------------------------
 # What nova-nix keeps for this user
 # ---------------------------------------------------------------------------
@@ -2520,6 +2540,7 @@ function Install-NovaNix([string]$Version, [string]$From) {
     }
     Register-InstalledApp -Release $reported.Substring($NovaNixReportPrefix.Length) -HasUninstaller ($null -ne $uninstaller)
     Write-SymlinkWarning
+    Write-LongPathWarning
     Write-Step "$reported is installed in $NovaNixRoot."
     Write-Step 'Open a new terminal to use it.'
 }
@@ -3077,6 +3098,22 @@ function Write-DaemonSymlinkWarning {
     }
 }
 
+# Turns Windows' long path setting on, for the programs the service's builds
+# run. An install works without it, so a machine that does not let it be set
+# gets a warning.
+function Enable-LongPath {
+    if (Test-LongPathEnabled) {
+        return
+    }
+    try {
+        [void](New-ItemProperty -LiteralPath $LongPathKey -Name $LongPathName -Value 1 -PropertyType DWord -Force)
+        Write-Step "Turned on Windows' long path setting ($LongPathName), so a build's files can have paths of 260 characters or more. It stays on when nova-nix is removed."
+    } catch {
+        Write-Warning "Windows' long path setting could not be turned on: $($_.Exception.Message)"
+        Write-LongPathWarning
+    }
+}
+
 # ---------------------------------------------------------------------------
 # Install and uninstall for every user
 # ---------------------------------------------------------------------------
@@ -3166,6 +3203,8 @@ function Install-NovaNixDaemon([string]$Version, [string]$From) {
         Remove-Scratch $scratch
     }
     Register-InstalledApp -Release $reported.Substring($NovaNixReportPrefix.Length) -HasUninstaller ($null -ne $uninstaller) -Daemon
+    # Before the service starts, whose builds then find it on.
+    Enable-LongPath
     Start-DaemonService
     Write-DaemonSymlinkWarning
     Write-Step "$reported is installed in $NovaNixRoot, for every user."
@@ -3333,6 +3372,7 @@ function Invoke-InstallerAction([string]$Version, [string]$From, [switch]$StoreO
         Assert-ExistingStoreOwned
         Install-Store
         Write-SymlinkWarning
+        Write-LongPathWarning
         return
     }
     $unset = 'LOCALAPPDATA'
