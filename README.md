@@ -369,7 +369,9 @@ The archive unpacks to a single directory holding `bin/`, `share/`, on Linux
   executable, which is what lets an installed nova-nix build rather than only
   evaluate. `nova-nix develop` and `print-dev-env` run the script to capture a
   derivation's build environment.
-- `libexec/`, on Linux: the shell a sandboxed build runs as `/bin/sh`.
+- `libexec/`, on Linux: the shell a sandboxed build runs as `/bin/sh`, and
+  `pasta`, which gives a sandboxed fixed-output build, such as a download, a
+  network namespace of its own.
 
 What each build of the executable needs from the system:
 
