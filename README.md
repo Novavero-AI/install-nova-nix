@@ -226,11 +226,11 @@ covers what it sets up, upgrading, and moving from an install for one user.
 Arguments go after the script block on Windows, or after `sh -s --`:
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1))) -Version 0.20.0.0
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1))) -Version 0.21.0.0
 ```
 
 ```sh
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.sh | sh -s -- --version 0.20.0.0
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.sh | sh -s -- --version 0.21.0.0
 ```
 
 | `install.sh` | `install.ps1` | Does |
