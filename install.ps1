@@ -178,6 +178,9 @@ $NovaNixServiceKey = "SYSTEM\CurrentControlSet\Services\$NovaNixServiceName"
 $NovaNixServiceStartSeconds = 60
 $NovaNixServiceStopSeconds = 100
 $NovaNixServicePollMilliseconds = 500
+# What Windows answers a start of a service that runs already,
+# ERROR_SERVICE_ALREADY_RUNNING.
+$ServiceAlreadyRunning = 1056
 # The local group of the accounts nova-nix runs fixed-output builds as, which a
 # store's directory lets create entries there as it does the group of the others.
 $NovaNixFixedOutputGroup = 'nixfod'
@@ -3017,6 +3020,44 @@ function Wait-ServiceState($Service, [string[]]$Until, [int]$Seconds) {
     return $Service.Status.ToString()
 }
 
+# How the service starts, in sc.exe's words, or nothing where there is no
+# service.
+function Get-ServiceStart {
+    $machine = Open-MachineHive
+    try {
+        $key = $machine.OpenSubKey($NovaNixServiceKey)
+        if ($null -eq $key) {
+            return $null
+        }
+        try {
+            $start = @{ 2 = 'auto'; 3 = 'demand'; 4 = 'disabled' }[$key.GetValue('Start')]
+            if ($start -eq 'auto' -and $key.GetValue('DelayedAutostart') -eq 1) {
+                return 'delayed-auto'
+            }
+            return $start
+        } finally {
+            $key.Close()
+        }
+    } finally {
+        $machine.Close()
+    }
+}
+
+# Sets how the service starts. Windows PowerShell's Set-Service has no delayed
+# start.
+function Set-ServiceStart {
+    [CmdletBinding(SupportsShouldProcess)]
+    param([Parameter(Mandatory)][string]$Start)
+
+    if (-not $PSCmdlet.ShouldProcess($NovaNixServiceName, "Set the start to $Start")) {
+        return
+    }
+    $said = & (Join-Path ([Environment]::SystemDirectory) 'sc.exe') config $NovaNixServiceName start= $Start
+    if ($LASTEXITCODE -ne 0) {
+        throw "how the $NovaNixServiceName service starts could not be set to ${Start}: $($said -join ' ')"
+    }
+}
+
 # Stops the service, which waits for the builds it is running to end first, and
 # answers whether it was running. A service that has not stopped in time is
 # refused before anything of the install has changed; it was asked to stop, so
@@ -3062,7 +3103,11 @@ function Start-DaemonService {
         }
     } catch [System.InvalidOperationException] {
         $cause = if ($null -ne $_.Exception.InnerException) { $_.Exception.InnerException } else { $_.Exception }
-        throw "the $NovaNixServiceName service did not start: $($cause.Message); $events"
+        # Windows may have started it since, for a client of its pipe.
+        $started = $cause -is [System.ComponentModel.Win32Exception] -and $cause.NativeErrorCode -eq $ServiceAlreadyRunning
+        if (-not $started) {
+            throw "the $NovaNixServiceName service did not start: $($cause.Message); $events"
+        }
     }
     $status = Wait-ServiceState -Service $service -Until @('Running', 'Stopped') -Seconds $NovaNixServiceStartSeconds
     if ($status -ne 'Running') {
@@ -3120,9 +3165,9 @@ function Enable-LongPath {
 
 # Puts the unpacked program in place of the install, with the service stopped
 # for it, since a folder cannot be replaced while a program runs from it. An
-# install that cannot be replaced stays as it was, and the service is started
-# again.
-function Install-DaemonProgram([string]$Staged) {
+# install that cannot be replaced stays as it was, and the service, which
+# started as Start says before it was disabled, is started again.
+function Install-DaemonProgram([string]$Staged, [string]$Start) {
     $wasRunning = Stop-DaemonService
     try {
         Move-Install -Staged $Staged
@@ -3130,6 +3175,7 @@ function Install-DaemonProgram([string]$Staged) {
         $reason = $_.Exception.Message
         if ($wasRunning) {
             try {
+                Set-ServiceStart -Start $Start
                 Start-DaemonService
             } catch {
                 Write-Warning "the $NovaNixServiceName service could not be started again: $($_.Exception.Message)"
@@ -3193,11 +3239,31 @@ function Install-NovaNixDaemon([string]$Version, [string]$From) {
         Protect-ProgramTree -Path $release.Staged
         Write-Step 'Checking what the service needs of this machine'
         Invoke-NovaNixCommand -Executable (Join-Path $release.Staged 'bin\nova-nix.exe') -Arguments @('daemon', 'install', '--store', $NovaNixStore, '--dry-run')
-        Install-DaemonProgram -Staged $release.Staged
+        # Windows starts a stopped service again for a client of its pipe, and one
+        # that failed a moment before, but not a disabled one. nova-nix has it
+        # start automatically when it registers it.
+        $start = Get-ServiceStart
+        $registered = $false
         try {
-            Install-DaemonService
-        } catch {
-            throw "$($_.Exception.Message); the install in $NovaNixRoot is not set up: run this again to finish it, or with -Daemon -Uninstall to remove it$(Get-StoppedServiceNote)"
+            if ($null -ne $start) {
+                Set-ServiceStart -Start 'disabled'
+            }
+            Install-DaemonProgram -Staged $release.Staged -Start $start
+            try {
+                Install-DaemonService
+            } catch {
+                throw "$($_.Exception.Message); the install in $NovaNixRoot is not set up: run this again to finish it, or with -Daemon -Uninstall to remove it$(Get-StoppedServiceNote)"
+            }
+            $registered = $true
+        } finally {
+            # An interrupt runs this too, and no catch.
+            if (-not $registered -and $null -ne $start) {
+                try {
+                    Set-ServiceStart -Start $start
+                } catch {
+                    Write-Warning $_.Exception.Message
+                }
+            }
         }
     } finally {
         Remove-Scratch $scratch
