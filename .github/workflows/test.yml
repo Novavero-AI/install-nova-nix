@@ -5282,24 +5282,38 @@ jobs:
           Assert-DaemonInstalled $env:FLOOR
 
       # A folder cannot be replaced while a program runs from it. The refusal
-      # leaves the service running and no folder of the install's own behind.
+      # leaves the service running and no folder of the install's own behind. An
+      # install that is interrupted while it waits for that program leaves the
+      # service stopped, and starting as it did before.
       - name: An install nova-nix runs from is refused, and the service runs again
         run: |
           . $env:HELPERS
           $held = [System.IO.File]::Open($Exe, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
           try {
             Assert-Refused 'could not be replaced' @{ Daemon = $true; From = $env:RELEASE_DIR }
+            if ((Get-Service -Name $ServiceName).Status -ne 'Running') { throw 'the service was left stopped' }
+            $shell = [powershell]::Create().AddScript('param($Source, $From) & ([scriptblock]::Create($Source)) -Daemon -From $From')
+            [void]$shell.AddArgument((Get-Content -Raw -LiteralPath install.ps1)).AddArgument($env:RELEASE_DIR)
+            $run = $shell.BeginInvoke()
+            while (-not (@($shell.Streams.Information.ReadAll()) -match 'trying again for a few seconds')) {
+              if ($run.IsCompleted) { throw "the install ended before it reached the move: $($shell.InvocationStateInfo.Reason.Message)" }
+              Start-Sleep -Milliseconds 100
+            }
+            if ((Get-Service -Name $ServiceName).StartType -ne 'Disabled') { throw 'the service is not disabled while its program is replaced' }
+            $shell.Stop()
+            $shell.Dispose()
           } finally {
             $held.Dispose()
           }
-          if ((Get-Service -Name $ServiceName).Status -ne 'Running') { throw 'the service was left stopped' }
+          Start-Service -Name $ServiceName
           $left = @(Get-ChildItem -LiteralPath $env:ProgramW6432 -Force | Where-Object { $_.Name -like '.nova-nix-*' -or $_.Name -like 'nova-nix.previous-*' })
           if ($left.Count -ne 0) { throw "left in Program Files: $($left.Name -join ', ')" }
           Assert-DaemonInstalled $env:FLOOR
 
       # Through the scriptblock form with a version, which is how an install that
       # names the release it wants runs. The service restarts and the accounts
-      # and the store stay as they are.
+      # and the store stay as they are. All the while another program asks for the
+      # service to be started, as Windows does for a client of its pipe.
       - name: Upgrade to ${{ env.RELEASE }} in place
         if: env.RELEASE != env.FLOOR
         run: |
@@ -5307,7 +5321,27 @@ jobs:
           $service = Get-CimInstance -ClassName Win32_Service -Filter "Name='$ServiceName'"
           $before = $service.ProcessId
           $accounts = @(net localgroup nixbld) + @(net localgroup nixfod)
-          & ([scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))) -Daemon -Version $env:VERSION
+          $asked = Join-Path $env:RUNNER_TEMP 'service-asked'
+          $starter = Start-Job -ArgumentList $ServiceName, $asked -ScriptBlock {
+            param($Name, $Asked)
+            while ($true) {
+              sc.exe start $Name | Out-Null
+              Add-Content -LiteralPath $Asked -Value $LASTEXITCODE
+              Start-Sleep -Milliseconds 20
+            }
+          }
+          try {
+            while (-not (Test-Path -LiteralPath $asked)) {
+              if ($starter.State -notin 'NotStarted', 'Running') { throw "the program that asks for the service ended: $($starter.State)" }
+              Start-Sleep -Milliseconds 100
+            }
+            & ([scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))) -Daemon -Version $env:VERSION
+          } finally {
+            Stop-Job $starter
+            Remove-Job $starter -Force
+          }
+          # ERROR_SERVICE_DISABLED: it was asked for while the install kept it stopped.
+          if ((Get-Content -LiteralPath $asked) -notcontains '1058') { throw 'the service was never asked for while it was disabled' }
           $service = Get-CimInstance -ClassName Win32_Service -Filter "Name='$ServiceName'"
           if ($service.ProcessId -eq $before) { throw 'the service was not started again' }
           $after = @(net localgroup nixbld) + @(net localgroup nixfod)
