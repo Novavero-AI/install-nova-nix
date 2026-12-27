@@ -242,12 +242,18 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero
 | `--uninstall` | `-Uninstall` | Removes nova-nix and the `PATH` entries the installer added, and on Windows its entry in Installed apps. The store stays. |
 | `--remove-store` | `-RemoveStore` | With uninstall, removes the store and what the installer set up for it, and the profiles and caches nova-nix keeps for this user. |
 
-Run the installer again to upgrade: it replaces the install with the release
-it names.
+[`nova-nix upgrade`](https://github.com/Novavero-AI/nova-nix/blob/main/docs/guides/upgrade.md)
+puts the newest release, or the one you name, in the place of the one you have.
+Running the installer again does the same, and is how you upgrade an install for
+every user on Linux and macOS, with `--daemon`.
 
 ### Uninstall
 
 #### Windows
+
+If you used `nova-nix pc`, run `nova-nix pc remove` first, in a PowerShell that
+is not elevated. It gives back the settings, variables and `PATH` entries that
+`pc` changed, which otherwise stay as they are.
 
 Remove nova-nix from Settings, Apps, Installed apps (Apps & features on
 Windows 10), or from Control Panel's Programs and Features. That removes
@@ -312,7 +318,8 @@ whose Uninstall asks Windows for administrator rights and removes the same.
 Removing the store also removes your profiles and what nova-nix recorded of its
 fetches and downloads. While the store stays, so do they. A profile is removed
 only where its links lead into this store, since upstream Nix keeps profiles in
-the same places. Any other link is left, and named.
+the same places. Any other link is left, and named. The record `nova-nix pc`
+keeps in `%LOCALAPPDATA%\nova-nix\pc`, with the files it replaced, stays.
 
 The store is removed only once [the ownership check](#the-ownership-check) finds
 it yours, and never through a link. With the daemon flag on Windows, the check

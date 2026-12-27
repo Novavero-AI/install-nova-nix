@@ -172,8 +172,8 @@ $NovaNixDaemonMinVersion = '0.17.0.0'
 $NovaNixDaemonMinBuild = 17763
 # The Windows service nova-nix daemon install registers, by its name and the key
 # it is registered under, and the longest waits, in seconds, for it to start and
-# to stop. A service stops once its builds end, which nova-nix allows 95 seconds
-# for.
+# to stop. A stop ends the builds the service is running, which nova-nix allows
+# 95 seconds for.
 $NovaNixServiceName = 'nova-nix'
 $NovaNixServiceKey = "SYSTEM\CurrentControlSet\Services\$NovaNixServiceName"
 $NovaNixServiceStartSeconds = 60
@@ -3067,10 +3067,9 @@ function Set-ServiceStart {
     }
 }
 
-# Stops the service, which waits for the builds it is running to end first, and
-# answers whether it was running. A service that has not stopped in time is
-# refused before anything of the install has changed; it was asked to stop, so
-# it may still stop once its builds end.
+# Stops the service, which ends the builds it is running, and answers whether it
+# was running. A service that has not stopped in time is refused before anything
+# of the install has changed; it was asked to stop, so it may still stop later.
 function Stop-DaemonService {
     [CmdletBinding(SupportsShouldProcess)]
     [OutputType([bool])]
@@ -3083,14 +3082,14 @@ function Stop-DaemonService {
     if (-not $PSCmdlet.ShouldProcess($NovaNixServiceName, 'Stop')) {
         return $false
     }
-    Write-Step "Stopping the $NovaNixServiceName service, which lets the builds it is running end first"
+    Write-Step "Stopping the $NovaNixServiceName service, which ends the builds it is running"
     $settled = Wait-ServiceState -Service $service -Until @('Running', 'Stopped', 'StopPending') -Seconds $NovaNixServiceStartSeconds
     if ($settled -eq 'Running') {
         $service.Stop()
     }
     $status = Wait-ServiceState -Service $service -Until @('Stopped') -Seconds $NovaNixServiceStopSeconds
     if ($status -ne 'Stopped') {
-        throw "the $NovaNixServiceName service is still $status $NovaNixServiceStopSeconds seconds after it was asked to stop, which builds it is running may be keeping it from; nothing of the install has changed, but the service may stop once they end: run this again then, or start it with Start-Service $NovaNixServiceName"
+        throw "the $NovaNixServiceName service is still $status $NovaNixServiceStopSeconds seconds after it was asked to stop; nothing of the install has changed, but the service may still stop: run this again then, or start it with Start-Service $NovaNixServiceName"
     }
     return $true
 }
