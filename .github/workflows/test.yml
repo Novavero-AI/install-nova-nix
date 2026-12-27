@@ -4007,6 +4007,33 @@ jobs:
           if (Test-Path -LiteralPath $cache) { throw "$cache is still there" }
           if ((Get-Content -LiteralPath (Join-Path $target 'kept.txt')) -cne 'kept') { throw 'what the cache led to went with it' }
 
+      # nova-nix pc keeps the files and settings it replaced in pc, beside the
+      # fetch cache. The cache goes, as the link where it is one, and pc stays.
+      - name: What nova-nix pc keeps beside the fetch cache is left, and its folder named
+        run: |
+          $folder = Join-Path $env:LOCALAPPDATA 'nova-nix'
+          $fetch = Join-Path $folder 'fetch'
+          $original = Join-Path $folder 'pc\originals\settings.json'
+          $target = Join-Path $env:RUNNER_TEMP 'fetch-target'
+          [void](New-Item -ItemType Directory -Force -Path (Split-Path -Parent $original), $target)
+          Set-Content -LiteralPath $original -Value 'mine'
+          Set-Content -LiteralPath (Join-Path $target 'kept.txt') -Value 'kept'
+          foreach ($kind in 'Directory', 'Junction') {
+            if ($kind -ceq 'Junction') {
+              [void](New-Item -ItemType Junction -Path $fetch -Target $target)
+            } else {
+              [void](New-Item -ItemType Directory -Path (Join-Path $fetch 'key'))
+            }
+            # Each information record is read as the message it holds, so no line is wrapped or laid out as a table.
+            $log = (& ([scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))) -Uninstall -RemoveStore 6>&1 | ForEach-Object { [string]$_ }) -join "`n"
+            Write-Host $log
+            if (Test-Path -LiteralPath $fetch) { throw "$fetch, a $kind, is still there" }
+            if ((Get-Content -LiteralPath $original) -cne 'mine') { throw "$original did not survive" }
+            if (-not $log.Contains("Left $folder in place: it holds more than -RemoveStore removes")) { throw "the output does not name $folder as left" }
+          }
+          if ((Get-Content -LiteralPath (Join-Path $target 'kept.txt')) -cne 'kept') { throw 'what the cache led to went with it' }
+          Remove-Item -LiteralPath $folder -Recurse
+
       # What stands where a profile link goes, and is not a link, is not
       # nova-nix's to remove, with whatever is in it.
       - name: A folder where the profile link goes is left, and named
@@ -5425,12 +5452,22 @@ jobs:
           if ((Get-StorePath (($again.Output -split "`n")[-1]) 'single-user') -ne $path) { throw 'the service built it again, to another path' }
           Write-Host "ok    $path is valid, in the service's store"
 
+      # The fetch cache of the user who runs it goes with the store, and what
+      # nova-nix pc keeps beside it stays.
       - name: Uninstall with the store
         run: |
           . $env:HELPERS
+          $folder = Join-Path $env:LOCALAPPDATA 'nova-nix'
+          $fetch = Join-Path $folder 'fetch'
+          $original = Join-Path $folder 'pc\originals\settings.json'
+          [void](New-Item -ItemType Directory -Force -Path (Split-Path -Parent $original), (Join-Path $fetch 'key'))
+          Set-Content -LiteralPath $original -Value 'mine'
           & ([scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))) -Daemon -Uninstall -RemoveStore
           Assert-DaemonRemoved $env:MACHINE_PATH
           if (Test-Path -LiteralPath $StoreRoot) { throw "$StoreRoot is still there" }
+          if (Test-Path -LiteralPath $fetch) { throw "$fetch is still there" }
+          if ((Get-Content -LiteralPath $original) -cne 'mine') { throw "$original did not survive" }
+          Remove-Item -LiteralPath $folder -Recurse
 
       # Each of these is refused with nothing of the install's own changed, and
       # leaves the machine as it was found.

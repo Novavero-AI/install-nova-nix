@@ -95,6 +95,7 @@ $NovaNixProfileLink = '.nix-profile'
 $NovaNixProfilesFolder = 'profiles'
 $NovaNixDefaultProfile = 'profile'
 $NovaNixCacheName = 'nova-nix'
+$NovaNixFetchesName = 'fetch'
 $NovaNixDownloadsName = 'nova-nix-fetcher-v1'
 # Where nova-nix puts the home of a user whose USERPROFILE is not set.
 $NovaNixDefaultHome = 'C:\Users\Default'
@@ -1925,7 +1926,9 @@ function Write-LongPathWarning {
 # Nix uses, so a real Nix install can hold the same places. -RemoveStore removes
 # what it recorded and each profile link and generation that leads into the
 # store, which are dead once it is gone. A link that leads anywhere else is
-# left, and named.
+# left, and named. So is the folder nova-nix pc keeps beside the recorded
+# fetches: it holds the files and settings pc replaced, which the user may have
+# nowhere else.
 
 # Whether a path is absolute and on a drive: a drive letter and a separator. A
 # UNC path is not taken, since entries are opened with the \\?\ prefix, which
@@ -2168,20 +2171,26 @@ function Remove-EmptyDirectory {
         $native::Remove($folder.FullName)
         Write-Step "Removed $Path"
     } else {
-        Write-Step "Left $Path in place: it holds more than nova-nix keeps there"
+        Write-Step "Left $Path in place: it holds more than -RemoveStore removes"
     }
 }
 
 # Removes the caches and the profiles nova-nix keeps for this user, once the
 # store is gone, and the folders that leaves empty. The links are the default
 # profile's, in the home folder and in the state folder, and each link in the
-# profiles folder, which is not entered when it is itself a link.
+# profiles folder, which is not entered when it is itself a link. Of the folder
+# the fetch cache is in, only the cache is removed, unless that folder is a
+# link, which goes as the link.
 function Uninstall-NovaNixState {
+    $fetchFolders = @()
     $cache = Get-NovaNixCacheFolder
     if (-not $cache) {
         Write-Step "Left nova-nix's fetch cache in place: where it keeps it is not a path on a drive"
-    } else {
+    } elseif (Test-LinkEntry $cache) {
         Remove-Cache -Path $cache
+    } else {
+        Remove-Cache -Path ([System.IO.Path]::Combine($cache, $NovaNixFetchesName))
+        $fetchFolders = @($cache)
     }
     $cacheFolders = @(Get-NixCacheFolder)
     if ($cacheFolders.Count -eq 0) {
@@ -2211,7 +2220,7 @@ function Uninstall-NovaNixState {
     }
     # Each folder once, without regard to case, and after the folders inside
     # it, which have longer paths.
-    foreach ($directory in ($cacheFolders + $made | Sort-Object -Unique | Sort-Object -Property Length -Descending)) {
+    foreach ($directory in ($fetchFolders + $cacheFolders + $made | Sort-Object -Unique | Sort-Object -Property Length -Descending)) {
         Remove-EmptyDirectory -Path $directory
     }
 }
