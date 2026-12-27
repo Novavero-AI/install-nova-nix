@@ -379,11 +379,12 @@ Open a new terminal, and nova-nix is on its `Path`:
   the network or through Remote Desktop.
 - **The store**, `C:\nix\store`, which nova-nix hands to the service. Users can
   read it and add to it through the service, and cannot write it.
-- **The service**, `nova-nix`, which runs as `NT SERVICE\nova-nix`, starts at
-  boot, is started again if it fails, and is started now. Its messages go to the
-  Application event log under the source `nova-nix`. It starts a second service,
-  `nova-nix-devices`, which gives builds access to the null device and the mount
-  point manager and then stops.
+- **The service**, `nova-nix`, which runs as `NT SERVICE\nova-nix` and is
+  started now. Windows starts it at each boot, after its other automatic
+  services, again if it fails, and, while it is stopped, when a user's command
+  needs it. Its messages go to the Application event log under the source
+  `nova-nix`. It starts a second service, `nova-nix-devices`, which gives builds
+  access to the null device and the mount point manager and then stops.
 - **`%ProgramData%\nix`**, where the settings the service reads go.
 - **An entry in Installed apps**, `nova-nix (all users)`.
 
@@ -405,19 +406,21 @@ service has the store.
 
 ### Upgrade
 
-Run the install again. The accounts and the store stay as they are. The
-installer:
+Run [`nova-nix upgrade`](https://github.com/Novavero-AI/nova-nix/blob/main/docs/guides/upgrade.md#upgrade-an-install-for-every-user-on-windows)
+in an elevated PowerShell, or run the install again. The accounts and the store
+stay as they are. The installer:
 
-1. stops the service, which waits for the builds it is running to end, for up to
-   100 seconds
+1. disables the service, so that Windows does not start it meanwhile, and stops
+   it, which ends the builds it is running, waiting up to 100 seconds for it
 2. puts the new program in its place
 3. has nova-nix register the service again
 4. starts the service
 
 Where the service has not stopped in that time, the installer fails with the
-previous program in place. Run it again once the builds have ended. Where the
+previous program in place. Run it again once the service has stopped. Where the
 program cannot be replaced, the installer says so, leaves the previous program
-in place and starts the service again.
+in place and starts the service again. An installer that is cut short can leave
+the service disabled until you run it again.
 
 ### Check that it runs
 
@@ -435,6 +438,10 @@ administrator, then run `Restart-Service nova-nix`.
 
 ### Uninstall
 
+Each user who used `nova-nix pc` runs `nova-nix pc remove` first, in a PowerShell
+that is not elevated. It gives back the settings, variables and `Path` entries of
+that user that `pc` changed, which otherwise stay as they are.
+
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1))) -Daemon -Uninstall
 ```
@@ -447,7 +454,8 @@ Windows for administrator rights. `%ProgramData%\nix` stays.
 The store goes to the administrator who ran it. `-RemoveStore` removes the store
 instead, once [the ownership check](../../README.md#the-ownership-check) finds
 it that administrator's. It also removes the profiles and caches nova-nix keeps
-for that user.
+for that user, and leaves the record `nova-nix pc` keeps, as the README's
+[What goes with the store](../../README.md#what-goes-with-the-store) says.
 
 `-Uninstall` without `-Daemon` leaves an install for every user in place. A run
 that stops partway is finished by running it again.
