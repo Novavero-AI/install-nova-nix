@@ -226,11 +226,11 @@ covers what it sets up, upgrading, and moving from an install for one user.
 Arguments go after the script block on Windows, or after `sh -s --`:
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1))) -Version 0.23.0.0
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1))) -Version 0.25.0.0
 ```
 
 ```sh
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.sh | sh -s -- --version 0.23.0.0
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.sh | sh -s -- --version 0.25.0.0
 ```
 
 | `install.sh` | `install.ps1` | Does |
@@ -242,7 +242,7 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero
 | `--uninstall` | `-Uninstall` | Removes nova-nix and the `PATH` entries the installer added, and on Windows its entry in Installed apps. The store stays. |
 | `--remove-store` | `-RemoveStore` | With uninstall, removes the store and what the installer set up for it, and the profiles and caches nova-nix keeps for this user. |
 
-[`nova-nix upgrade`](https://github.com/Novavero-AI/nova-nix/blob/main/docs/guides/upgrade.md)
+[`nova-nix upgrade`](https://novavero.ai/docs/nova-nix/guides/upgrade)
 puts the newest release, or the one you name, in the place of the one you have.
 Running the installer again does the same, and is how you upgrade an install for
 every user on Linux and macOS, with `--daemon`.

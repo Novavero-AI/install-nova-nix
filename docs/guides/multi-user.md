@@ -406,7 +406,7 @@ service has the store.
 
 ### Upgrade
 
-Run [`nova-nix upgrade`](https://github.com/Novavero-AI/nova-nix/blob/main/docs/guides/upgrade.md#upgrade-an-install-for-every-user-on-windows)
+Run [`nova-nix upgrade`](https://novavero.ai/docs/nova-nix/guides/upgrade#upgrade-an-install-for-every-user-on-windows)
 in an elevated PowerShell, or run the install again. The accounts and the store
 stay as they are. The installer:
 
