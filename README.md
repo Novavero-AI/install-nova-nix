@@ -27,7 +27,9 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero
 ```
 
 Run it as yourself, not with `sudo`: it asks for your password when a step
-needs root. Then open a new terminal:
+needs root. On Windows the script downloads the release, checks it and starts
+it, and nova-nix installs itself: it says what it will do and asks first, where
+Enter is yes. Then open a new terminal:
 
 ```console
 $ nova-nix eval --expr '1 + 2'
@@ -65,7 +67,7 @@ needs `--store`:
   can change it. nova-nix makes symbolic links, which Windows allows only in
   Developer Mode (Settings, For developers) or an elevated shell. A build whose
   own files have paths of 260 characters or more needs Windows' long path
-  setting, which is off on a new machine. The installer says what is missing, and
+  setting, which is off on a new machine. nova-nix says what is missing, and
   gives the command for the long path setting.
 
 Where upstream Nix already manages `/nix/store`, the installer leaves it alone,
@@ -75,7 +77,7 @@ and nova-nix needs a store of its own through `--store`.
 
 An install, and an uninstall that removes the store, first checks that the store
 is yours. A store that is not yours, or whose owner cannot be read, is left
-alone, and the installer stops before changing anything.
+alone, and nothing is changed.
 
 On Linux and macOS:
 
@@ -86,37 +88,23 @@ On Linux and macOS:
   when it is root's and holds only entries macOS makes there itself. Those are
   left as they are.
 
-On Windows:
-
-- `C:\nix` and everything in it must belong to you, SYSTEM or Administrators and
-  grant no other account a change, whether directly or inherited from `C:\`.
-- Read and execute for Users is fine. So is the right nova-nix gives `nixbld`,
-  its build accounts' local group, to create entries in `C:\nix\store` and
-  nothing else, by an entry on that directory alone.
-- Where a volume is mounted at `C:\nix`, all of this holds for the folder and
-  for the volume's root. System Volume Information, which Windows keeps in every
-  volume's root, is passed over.
+On Windows nova-nix makes the check, by the rules its reference gives for
+[`self install`](https://novavero.ai/docs/nova-nix/cli#self-install) and
+[`self uninstall`](https://novavero.ai/docs/nova-nix/cli#self-uninstall).
 
 A `C:\nix` that nova-nix 0.10.0.0 or earlier made itself is refused, since it
 carries the drive root's grant of modify to every signed-in user. Move it aside,
-and the installer makes a new one. One that nova-nix 0.11.0.0 or later made lets
+and nova-nix makes a new one. One that nova-nix 0.11.0.0 or later made lets
 other users change nothing, and is accepted.
 
 ### The store on another disk
 
 On Windows the store can live on another disk and keep its path, so what you
 build and download stays the same as what the binary cache holds. Mount an NTFS
-volume of that disk at `C:\nix`, and nowhere else. The installer holds the mount
-to these rules:
-
-- `C:\nix` must be the folder a volume is mounted in, as the mount manager
-  reports it. A junction there is refused, since it leads to a directory rather
-  than a volume's root.
-- A volume that also has a drive letter or another folder is refused, since that
-  would give the store a second path.
-- The folder and the volume's root must each pass
-  [the ownership check](#the-ownership-check). The installer gives both the
-  store's permissions.
+volume of that disk at `C:\nix`, and nowhere else. A junction at `C:\nix` and a
+volume that is mounted anywhere else are refused, and the folder and the
+volume's root must each pass [the ownership check](#the-ownership-check), as
+the reference for [`self install`](https://novavero.ai/docs/nova-nix/cli#self-install) says.
 
 A volume is mounted only in an empty folder, so move a store already in
 `C:\nix` aside first.
@@ -150,8 +138,8 @@ The steps need an administrator:
    ```
 
 3. Give the volume's root to Administrators, and take away the grants that let
-   other accounts change what is in it. The installer refuses a new volume's
-   root for each of these:
+   other accounts change what is in it. nova-nix refuses a new volume's root
+   for each of these:
 
    - It belongs to the account that formatted it, NETWORK SERVICE for
      `Format-Volume`.
@@ -169,9 +157,9 @@ The steps need an administrator:
    icacls $root /remove:g *S-1-3-0 *S-1-5-32-545 *S-1-5-11
    ```
 
-   The installer then gives the root the store's permissions, which let Users
+   The install then gives the root the store's permissions, which let Users
    read and run what it holds again. A volume formatted elsewhere may carry
-   other grants; the installer names each one it refuses.
+   other grants; nova-nix names each one it refuses.
 
 4. Take the drive letter away, so the store has one path:
 
@@ -211,8 +199,8 @@ macOS:
 curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.sh | sh -s -- --daemon
 ```
 
-On Windows, from an elevated PowerShell, where the daemon is nova-nix's Windows
-service:
+On Windows, where the daemon is nova-nix's Windows service, and Windows asks for
+administrator rights:
 
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1))) -Daemon
@@ -226,63 +214,60 @@ covers what it sets up, upgrading, and moving from an install for one user.
 Arguments go after the script block on Windows, or after `sh -s --`:
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1))) -Version 0.25.0.0
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1))) -Version 0.26.0.0
 ```
 
 ```sh
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.sh | sh -s -- --version 0.25.0.0
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.sh | sh -s -- --version 0.26.0.0
 ```
 
 | `install.sh` | `install.ps1` | Does |
 | --- | --- | --- |
 | `--daemon` | `-Daemon` | Installs nova-nix [for every user](#for-every-user) of the machine. With uninstall, removes that install. Not with the store-only flag. |
-| `--version VERSION` | `-Version VERSION` | Installs this release rather than the latest. |
-| `--from DIR` | `-From DIR` | Installs the archive in `DIR`, checked against `DIR`'s `SHA256SUMS`, rather than downloading it. Not with the version flag. |
+| `--version VERSION` | `-Version VERSION` | Installs this release rather than the latest. On Windows, 0.26.0.0 or later. |
+| `--from DIR` | `-From DIR` | Installs the archive in `DIR`, checked against `DIR`'s `SHA256SUMS`, rather than downloading it. Not with the version flag. On Windows, a release 0.26.0.0 or later. |
 | `--store-only` | `-StoreOnly` | Sets up the store and installs nothing. |
-| `--uninstall` | `-Uninstall` | Removes nova-nix and the `PATH` entries the installer added, and on Windows its entry in Installed apps. The store stays. |
-| `--remove-store` | `-RemoveStore` | With uninstall, removes the store and what the installer set up for it, and the profiles and caches nova-nix keeps for this user. |
+| `--uninstall` | `-Uninstall` | Removes nova-nix and the `PATH` entries its install added, and on Windows its entry in Installed apps. The store stays. |
+| `--remove-store` | `-RemoveStore` | With uninstall, removes the store and what was set up for it, and the profiles and caches nova-nix keeps for this user. |
+| | `-Yes` | Goes ahead without asking. Without a terminal to ask in, nothing is changed unless it is given. |
 
-[`nova-nix upgrade`](https://novavero.ai/docs/nova-nix/guides/upgrade)
+A Windows release before 0.26.0.0 is installed by the script of v1.9.2 of this
+repository:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1.9.2/install.ps1))) -Version 0.25.0.0
+```
+
+[`nova-nix self upgrade`](https://novavero.ai/docs/nova-nix/guides/upgrade)
 puts the newest release, or the one you name, in the place of the one you have.
-Running the installer again does the same, and is how you upgrade an install for
-every user on Linux and macOS, with `--daemon`.
+Running the installer again does the same. It is how you upgrade a nova-nix
+older than 0.26.0.0, which has no `self` commands, and an install for every user
+on Linux and macOS, with `--daemon`.
 
 ### Uninstall
 
 #### Windows
 
-If you used `nova-nix pc`, run `nova-nix pc remove` first, in a PowerShell that
-is not elevated. It gives back the settings, variables and `PATH` entries that
-`pc` changed, which otherwise stay as they are.
-
 Remove nova-nix from Settings, Apps, Installed apps (Apps & features on
-Windows 10), or from Control Panel's Programs and Features. That removes
-nova-nix, its entry there and the `PATH` entries the installer added. It keeps
-the store in `C:\nix`, so installing again finds everything you built or
-downloaded.
-
-To remove the store as well, run the uninstaller the install keeps, with
-`-RemoveStore`:
+Windows 10), from Control Panel's Programs and Features, or by its own command:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\nova-nix\uninstall.ps1" -RemoveStore
+nova-nix self uninstall
 ```
 
-If nova-nix is already gone from Installed apps, the installer removes the
-store it left:
+It says what it will remove and asks first. It keeps the store in `C:\nix`, so
+installing again finds everything you built or downloaded. `--remove-store`
+removes the store too. The reference for
+[`self uninstall`](https://novavero.ai/docs/nova-nix/cli#self-uninstall) says what goes and what stays.
+
+Where nova-nix does not run, is older than 0.26.0.0, or is gone and left its
+store, the installer removes it with the release it downloads:
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1))) -Uninstall -RemoveStore
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1))) -Uninstall
 ```
 
-`uninstall.ps1` is a copy of the installer that made the install, so it needs no
-download. Windows PowerShell runs it with its execution policy bypassed for that
-run, which a Group Policy that restricts scripts overrides.
-
-A host that reads a script one statement at a time, such as
-`powershell -Command -` fed from standard input, installs nova-nix without
-`uninstall.ps1` and the Installed apps entry, and says so. The installer's
-uninstall flag removes that install.
+With `-RemoveStore` added, it removes the store too.
 
 #### Linux and macOS
 
@@ -304,28 +289,29 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero
 The store goes to the user who runs it, or is removed with the remove-store
 flag.
 
-On Windows, from an elevated PowerShell:
+On Windows, where the install is listed in Installed apps as
+`nova-nix (all users)`, remove it there or by its own command. Windows asks for
+administrator rights:
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1))) -Daemon -Uninstall
+nova-nix self uninstall --daemon
 ```
 
-An install for every user is listed in Installed apps as `nova-nix (all users)`,
-whose Uninstall asks Windows for administrator rights and removes the same.
+A nova-nix older than 0.26.0.0 has no `self` commands, and the installer removes
+it, with `-Daemon -Uninstall`.
 
 #### What goes with the store
 
 Removing the store also removes your profiles and what nova-nix recorded of its
 fetches and downloads. While the store stays, so do they. A profile is removed
 only where its links lead into this store, since upstream Nix keeps profiles in
-the same places. Any other link is left, and named. The record `nova-nix pc`
-keeps in `%LOCALAPPDATA%\nova-nix\pc`, with the files it replaced, stays.
+the same places. Any other link is left, and named. On Windows the reference for
+[`self uninstall`](https://novavero.ai/docs/nova-nix/cli#self-uninstall) says what becomes of the record
+`nova-nix pc` keeps.
 
 The store is removed only once [the ownership check](#the-ownership-check) finds
-it yours, and never through a link. With the daemon flag on Windows, the check
-runs once nova-nix has handed the store back, since until then the service owns
-it. On macOS only the volume the installer's own records name is deleted, never
-one with the same name it has no record of.
+it yours, and never through a link. On macOS only the volume the installer's own
+records name is deleted, never one with the same name it has no record of.
 
 A `result` link that a build left in a folder leads into the store. On Windows
 remove it with `cmd /c rmdir result`: Windows PowerShell's `Remove-Item` offers
@@ -366,11 +352,10 @@ run it.
 
 The archive unpacks to a single directory holding `bin/`, `share/`, on Linux
 `libexec/`, and nova-nix's README, license and notices. Only `bin/` goes on
-`PATH`. On Windows the installer adds `uninstall.ps1` to that directory.
+`PATH`.
 
 - `bin/`: the `nova-nix` executable and `nova-nix-sandbox`, the sandbox's
-  helper, which nova-nix finds beside itself. The Windows archive of a release
-  older than the one `-Daemon` needs holds the executable alone.
+  helper, which nova-nix finds beside itself.
 - `share/`: the bundled `<nix/*>` search path, and
   `nova-nix/develop/get-env.sh`. The search path is resolved relative to the
   executable, which is what lets an installed nova-nix build rather than only
