@@ -1,7 +1,6 @@
 <#
 .SYNOPSIS
-Installs nova-nix on Windows, upgrades it, removes it, or sets up its store
-alone, by the program of a nova-nix release.
+Installs, upgrades or removes nova-nix on Windows.
 
 .DESCRIPTION
 Downloads a nova-nix release archive and the release's SHA256SUMS, refuses an
