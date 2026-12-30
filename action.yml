@@ -38,12 +38,46 @@ runs:
 
         repo=Novavero-AI/nova-nix
 
+        # Under RUNNER_TEMP rather than mktemp -d: on Windows this script runs
+        # in MSYS bash while curl and 7z are native programs, and an MSYS
+        # temp path is not one they can open.  RUNNER_TEMP is a native path
+        # on every runner.
+        work="${RUNNER_TEMP}/nova-nix-download"
+        rm -rf "${work}"
+        mkdir -p "${work}"
+
+        # GitHub answers .../releases/latest with a redirect to the newest
+        # release's tag.  Reading the version from it names one release for
+        # both downloads, where .../releases/latest/download/ could serve them
+        # from two releases if one is published in between.
+        latest_version() {
+          url="https://github.com/${repo}/releases/latest"
+          tag_prefix="https://github.com/${repo}/releases/tag/v"
+          answer=$(curl --silent --show-error \
+                        --retry 3 --retry-connrefused \
+                        --write-out '%{http_code} %{redirect_url}' \
+                        --output "${work}/latest" "${url}") || answer=000
+          case "${answer}" in
+            3??" ${tag_prefix}"*) printf '%s\n' "${answer#* "${tag_prefix}"}" ;;
+            *)
+              echo "::error::${url} names no release: HTTP ${answer%% *}." >&2
+              return 1
+              ;;
+          esac
+        }
+
+        if [ "${INPUT_VERSION}" = latest ]; then
+          version=$(latest_version) || exit 1
+        else
+          version=${INPUT_VERSION#v}
+        fi
+
         # The version becomes a path segment of the download URL, and curl
         # removes dot segments before the request, so a slash or a dot-dot in
         # it would fetch another repository's release and SHA256SUMS with it.
         # Not echoed: a line of unchecked text can read as a workflow command.
-        release='^v?[0-9]{1,9}(\.[0-9]{1,9}){3}$'
-        if [ "${INPUT_VERSION}" != latest ] && [[ ! "${INPUT_VERSION}" =~ ${release} ]]; then
+        release='^[0-9]{1,9}(\.[0-9]{1,9}){3}$'
+        if [[ ! "${version}" =~ ${release} ]]; then
           echo "::error::version must name a release, such as 0.27.0.0, or be latest"
           exit 1
         fi
@@ -57,18 +91,15 @@ runs:
 
         # The store setup is the installed program's own, which releases before
         # the one that install.ps1 and install.sh each name do not have.
-        if [ "${INPUT_VERSION}" != latest ]; then
-          if [ "${RUNNER_OS}" = Windows ]; then
-            oldest=$(sed -n "s/^[$]NovaNixSelfVersion = '\([0-9.]*\)'.*/\1/p" "${GITHUB_ACTION_PATH}/install.ps1")
-          else
-            oldest=$(sed -n 's/^self_version=\([0-9.]*\)$/\1/p' "${GITHUB_ACTION_PATH}/install.sh")
-          fi
-          : "${oldest:?the installer names no oldest release}"
-          version=${INPUT_VERSION#v}
-          if [ "$(printf '%s\n%s\n' "${oldest}" "${version}" | sort -V | head -n 1)" != "${oldest}" ]; then
-            echo "::error::nova-nix ${version} cannot set up the store: install a release before ${oldest} with v1.9.2 of Novavero-AI/install-nova-nix"
-            exit 1
-          fi
+        if [ "${RUNNER_OS}" = Windows ]; then
+          oldest=$(sed -n "s/^[$]NovaNixSelfVersion = '\([0-9.]*\)'.*/\1/p" "${GITHUB_ACTION_PATH}/install.ps1")
+        else
+          oldest=$(sed -n 's/^self_version=\([0-9.]*\)$/\1/p' "${GITHUB_ACTION_PATH}/install.sh")
+        fi
+        : "${oldest:?the installer names no oldest release}"
+        if [ "$(printf '%s\n%s\n' "${oldest}" "${version}" | sort -V | head -n 1)" != "${oldest}" ]; then
+          echo "::error::nova-nix ${version} cannot set up the store: install a release before ${oldest} with v1.9.2 of Novavero-AI/install-nova-nix"
+          exit 1
         fi
 
         case "${RUNNER_ARCH}" in
@@ -93,26 +124,12 @@ runs:
 
         stem="nova-nix-${platform}-${arch}"
         archive="${stem}.${ext}"
-
-        if [ "${INPUT_VERSION}" = latest ]; then
-          base="https://github.com/${repo}/releases/latest/download"
-        else
-          base="https://github.com/${repo}/releases/download/v${INPUT_VERSION#v}"
-        fi
-
-        # Under RUNNER_TEMP rather than mktemp -d: on Windows this script runs
-        # in MSYS bash while curl and 7z are native programs, and an MSYS
-        # temp path is not one they can open.  RUNNER_TEMP is a native path
-        # on every runner.
-        work="${RUNNER_TEMP}/nova-nix-download"
-        rm -rf "${work}"
-        mkdir -p "${work}"
+        base="https://github.com/${repo}/releases/download/v${version}"
 
         # --fail turns an HTTP error into exit 22, which reaches the log as a
         # bare "curl: (22) ... 404" and says nothing about what is missing.
-        # The status is captured instead, so the two ways a download 404s can
-        # be told apart and named: no release under that URL at all, or a
-        # release that exists without this platform's asset on it.
+        # The status is captured instead, so a 404 names the file and the
+        # release that was asked for it.
         fetch() {
           file=$1
           status=$(curl --silent --show-error --location \
@@ -123,11 +140,7 @@ runs:
             return 0
           fi
           if [ "${status}" = 404 ]; then
-            if [ "${INPUT_VERSION}" = latest ]; then
-              echo "::error::the latest ${repo} release carries no ${file}."
-            else
-              echo "::error::${repo} has no release v${INPUT_VERSION#v} carrying ${file}. Check the version against the releases page, and that this platform's archive was attached to it."
-            fi
+            echo "::error::${repo} has no release v${version} carrying ${file}. Check the version against the releases page, and that this platform's archive was attached to it."
           else
             echo "::error::downloading ${base}/${file} failed with HTTP ${status}."
           fi
