@@ -154,6 +154,13 @@ function Get-LatestVersion {
     return $location.Substring($prefix.Length)
 }
 
+# Refuses a release that does not install itself.
+function Assert-SelfCommand([string]$Release) {
+    if ([version]$Release -lt [version]$NovaNixSelfVersion) {
+        throw "nova-nix $Release has no self commands: install a release before $NovaNixSelfVersion with v1.9.2 of Novavero-AI/install-nova-nix"
+    }
+}
+
 # The release to download: the one named, or the newest. A release becomes a
 # path segment of the download URL, so nothing but its four numbers is let in.
 function Resolve-Release([string]$Version) {
@@ -164,9 +171,7 @@ function Resolve-Release([string]$Version) {
         throw 'a release is named by four numbers between dots, such as 0.26.0.0, or latest'
     }
     $release = $Version -creplace '\Av', ''
-    if ([version]$release -lt [version]$NovaNixSelfVersion) {
-        throw "nova-nix $release has no self commands: install a release before $NovaNixSelfVersion with v1.9.2 of Novavero-AI/install-nova-nix"
-    }
+    Assert-SelfCommand -Release $release
     return $release
 }
 
@@ -205,7 +210,9 @@ function Assert-Checksum([string]$ArchivePath, [string]$SumsPath) {
 
 # Gets the release's archive and checksums into the folder, from the directory
 # $From names or from the release's page, refuses an archive that does not match
-# its checksum, unpacks it and answers the path of its nova-nix.
+# its checksum, unpacks it, and answers the path of its nova-nix once that is
+# seen to run here and to install itself. A folder of -From can hold a release
+# of any age.
 function Expand-Release([string]$Folder, [string]$Version, [string]$From) {
     $zip = Join-Path $Folder $NovaNixArchive
     $sums = Join-Path $Folder 'SHA256SUMS'
@@ -219,7 +226,13 @@ function Expand-Release([string]$Folder, [string]$Version, [string]$From) {
     }
     Assert-Checksum -ArchivePath $zip -SumsPath $sums
     Expand-Archive -LiteralPath $zip -DestinationPath $Folder
-    return Join-Path $Folder "$NovaNixStem\bin\nova-nix.exe"
+    $program = Join-Path $Folder "$NovaNixStem\bin\nova-nix.exe"
+    $answer = "$(& $program --version)"
+    if ($LASTEXITCODE -ne 0) {
+        throw "the nova-nix in $NovaNixArchive does not run on this machine"
+    }
+    Assert-SelfCommand -Release ($answer -creplace '\Anova-nix ', '')
+    return $program
 }
 
 # Runs the program in this console, where it can ask. It starts in the

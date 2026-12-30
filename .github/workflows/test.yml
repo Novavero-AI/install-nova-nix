@@ -906,6 +906,14 @@ jobs:
           if ($result.ExitCode -eq 0) { throw 'ran a release with no self commands' }
           if (-not $result.Output.Contains('v1.9.2')) { throw 'the refusal does not name v1.9.2' }
           if ($result.Output.Contains('Downloading')) { throw 'the release was downloaded before it was refused' }
+          # The same release in a folder.
+          $old = Join-Path $env:RUNNER_TEMP 'no-self-commands'
+          [void](New-Item -ItemType Directory -Force -Path $old)
+          $ProgressPreference = 'SilentlyContinue'
+          foreach ($file in 'nova-nix-windows-x64.zip', 'SHA256SUMS') {
+            Invoke-WebRequest -Uri "https://github.com/Novavero-AI/nova-nix/releases/download/v$env:UPGRADE_FROM/$file" -OutFile (Join-Path $old $file) -UseBasicParsing
+          }
+          Assert-Fails "nova-nix $env:UPGRADE_FROM has no self commands" @{ From = $old; Yes = $true }
           Assert-NotInstalled
           Assert-NoScratch
           if (Test-Path -LiteralPath 'C:\nix') { throw 'C:\nix was made' }
