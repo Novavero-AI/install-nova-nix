@@ -310,9 +310,8 @@ its release's checksum, is refused before anything changes. The checksums come
 from the same release as the archive, so this shows the download is intact, not
 who published it.
 
-The installers read the latest release's version once and download both files
-from that release. The action's `latest` can fail when a release is published
-between its two downloads; pin `version` for a reproducible install.
+The installers and the action read the latest release's version once and
+download both files from that release.
 
 ## Contributing
 

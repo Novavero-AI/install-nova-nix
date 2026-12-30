@@ -48,9 +48,8 @@ To pin a release:
     version: 0.27.0.0
 ```
 
-`latest` is read when the step runs. The action downloads the archive and the
-checksums in two requests, so a release published between them can fail the
-step. Pin `version` for an install that does not change under you.
+`latest` is read when the step runs. Pin `version` for an install that does not
+change under you.
 
 ## Outputs
 
