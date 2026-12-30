@@ -28,12 +28,12 @@ env:
   NOVA_PKGS: https://github.com/Novavero-AI/nova-pkgs/archive/nova-pkgs-unstable.tar.gz
 
 jobs:
-  # The version input is free text, and the action splices it into its
-  # download URL, where a slash or a dot-dot would point it at another
-  # repository's release.  So it is checked once, before anything installs it.
+  # The version input is free text that the jobs below write into URLs and
+  # compare with what they installed, so it is checked once, before them.
   version:
     name: Version under test
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       version: ${{ steps.check.outputs.version }}
       release: ${{ steps.check.outputs.release }}
@@ -71,6 +71,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest, windows-11-arm]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -153,6 +154,7 @@ jobs:
     name: Build a package with it
     needs: version
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -196,6 +198,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     env:
       # The nixpkgs nova-nix's parity CI pins; cache.nixos.org holds its
       # hello for both runners.
@@ -219,7 +222,7 @@ jobs:
           set -euo pipefail
           [ ! -e "${HOME}/.nova-nix" ] || { echo "the action installed into ${HOME}/.nova-nix" >&2; exit 1; }
           for rc in "${HOME}/.profile" "${HOME}/.bash_profile" "${HOME}/.bash_login" "${HOME}/.bashrc" \
-            "${HOME}/.zshenv" "${HOME}/.config/fish/conf.d/nova-nix.fish"; do
+            "${HOME}/.zshenv" "${HOME}/.zprofile" "${HOME}/.config/fish/conf.d/nova-nix.fish"; do
             if [ -e "${rc}" ] && grep -qF 'added by the nova-nix installer' "${rc}"; then
               echo "the action put nova-nix on PATH in ${rc}" >&2
               exit 1
@@ -340,6 +343,7 @@ jobs:
   pinned:
     name: Install a pinned version${{ matrix.suffix }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -357,16 +361,19 @@ jobs:
         with:
           version: 0.27.0.0
 
-      - name: The pinned version evaluates
+      - name: The pinned version is the one installed, and it evaluates
         shell: bash
         run: |
           set -euo pipefail
+          got=$(nova-nix --version)
+          [ "$got" = 'nova-nix 0.27.0.0' ] || { echo "expected nova-nix 0.27.0.0, got $got" >&2; exit 1; }
           got=$(nova-nix eval --expr '1 + 2')
           [ "$got" = 3 ] || { echo "expected 3, got $got" >&2; exit 1; }
 
   refused:
     name: Refuse a version that is not a release
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -404,6 +411,7 @@ jobs:
           - os: windows-latest
             version: 0.25.0.0
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -431,6 +439,7 @@ jobs:
   refused-store:
     name: Refuse a store that is not the runner user's
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -458,11 +467,19 @@ jobs:
   lint:
     name: Lint the installers
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: The files are ASCII
+        run: |
+          if git grep -nIP '[^\x00-\x7F]'; then
+            echo "Non-ASCII characters found above" >&2
+            exit 1
+          fi
+
       - name: shellcheck
-        run: shellcheck install.sh .github/check-install-sh.sh
+        run: git ls-files -z '*.sh' | xargs -0 shellcheck
 
       - name: PSScriptAnalyzer
         shell: pwsh
@@ -780,6 +797,7 @@ jobs:
         # installed beside it.
         shell: [powershell, pwsh]
     runs-on: windows-latest
+    timeout-minutes: 30
     # The installer runs in the shell under test.
     defaults:
       run:
@@ -1078,6 +1096,7 @@ jobs:
       matrix:
         shell: [powershell, pwsh]
     runs-on: windows-11-arm
+    timeout-minutes: 30
     defaults:
       run:
         shell: ${{ matrix.shell }}
@@ -1158,6 +1177,7 @@ jobs:
     name: install.ps1 as a standard user
     needs: version
     runs-on: windows-latest
+    timeout-minutes: 30
     env:
       RELEASE: ${{ needs.version.outputs.release }}
       WORK: C:\novanix-user
