@@ -105,9 +105,9 @@ jobs:
 ## Build a package
 
 The package recipes are [nova-pkgs](https://github.com/Novavero-AI/nova-pkgs),
-which target Windows, so the job runs on a Windows runner, and need nova-nix
-0.16.0.0 or later. nova-nix finds `<nova-pkgs>` on its default search path and
-substitutes from cache.novavero.ai, so the build needs no checkout and no flag:
+which target Windows, so the job runs on a Windows runner. nova-nix finds
+`<nova-pkgs>` on its default search path and substitutes from
+cache.novavero.ai, so the build needs no checkout and no flag:
 
 ```yaml
 name: Build
