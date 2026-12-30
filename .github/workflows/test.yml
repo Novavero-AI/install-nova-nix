@@ -355,7 +355,7 @@ jobs:
       # not covered by the matrix above.
       - uses: ./
         with:
-          version: 0.26.0.0
+          version: 0.27.0.0
 
       - name: The pinned version evaluates
         shell: bash
@@ -388,12 +388,22 @@ jobs:
           [ -z "$BIN_DIR" ] || { echo "installed into $BIN_DIR" >&2; exit 1; }
           [ ! -e /nix ] || { echo "set up /nix before refusing" >&2; exit 1; }
 
-  # On Windows the store is set up by the installed release itself, which a
-  # release without self commands cannot do, so the action refuses one before
-  # it downloads it.
+  # The store is set up by the installed release itself, which a release
+  # before the oldest one a script names cannot do, so the action refuses one
+  # before it downloads it.
   refused-old:
-    name: Refuse a release with no self commands on Windows
-    runs-on: windows-latest
+    name: Refuse a release that cannot set up the store (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            version: 0.26.0.0
+          - os: macos-latest
+            version: 0.26.0.0
+          - os: windows-latest
+            version: 0.25.0.0
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -401,17 +411,19 @@ jobs:
         id: nova
         continue-on-error: true
         with:
-          version: 0.25.0.0
+          version: ${{ matrix.version }}
 
       - name: The action refused it before downloading or setting up the store
-        shell: pwsh
+        shell: bash
         env:
           OUTCOME: ${{ steps.nova.outcome }}
           BIN_DIR: ${{ steps.nova.outputs.bin-dir }}
         run: |
-          if ($env:OUTCOME -ne 'failure') { throw "expected failure, got $env:OUTCOME" }
-          if ($env:BIN_DIR) { throw "installed into $env:BIN_DIR" }
-          if (Test-Path -LiteralPath 'C:\nix') { throw 'C:\nix was made before refusing' }
+          set -euo pipefail
+          [ "$OUTCOME" = failure ] || { echo "expected failure, got $OUTCOME" >&2; exit 1; }
+          [ -z "$BIN_DIR" ] || { echo "installed into $BIN_DIR" >&2; exit 1; }
+          if [ "${RUNNER_OS}" = Windows ]; then store=/c/nix; else store=/nix; fi
+          [ ! -e "${store}" ] || { echo "set up ${store} before refusing" >&2; exit 1; }
 
   # The action's store setup makes the installer's checks: a /nix of root's
   # that holds something is not the runner user's to take. The action

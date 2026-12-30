@@ -23,9 +23,8 @@ Do not open a public issue for a vulnerability. Report it privately through
 
 `install.sh` is POSIX sh, for macOS and Linux. `install.ps1` runs in Windows
 PowerShell 5.1 and PowerShell 7. `action.yml` is a composite action that
-installs a release on a GitHub Actions runner and sets up its store, with
-`install.sh` on macOS and Linux and with the release itself on Windows. The
-installers change the machine they run on, so try a change on one you can reset.
+installs a release on a GitHub Actions runner and has the release set up its
+store. The installers change the machine they run on, so try a change on one you can reset.
 The Test workflow runs the installers and the action on Windows, macOS and Linux
 for every pull request.
 
