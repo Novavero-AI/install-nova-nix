@@ -9,9 +9,9 @@ branding:
 inputs:
   version:
     description: >-
-      The version to install, with or without a leading v (for example 0.26.0.0),
-      or "latest" for the most recent release. On Windows it must be 0.26.0.0
-      or later.
+      The version to install, with or without a leading v (for example 0.27.0.0),
+      or "latest" for the most recent release. It must be 0.26.0.0 or later on
+      Windows, and 0.27.0.0 or later on Linux and macOS.
     required: false
     default: latest
 
@@ -44,7 +44,7 @@ runs:
         # Not echoed: a line of unchecked text can read as a workflow command.
         release='^v?[0-9]{1,9}(\.[0-9]{1,9}){3}$'
         if [ "${INPUT_VERSION}" != latest ] && [[ ! "${INPUT_VERSION}" =~ ${release} ]]; then
-          echo "::error::version must name a release, such as 0.26.0.0, or be latest"
+          echo "::error::version must name a release, such as 0.27.0.0, or be latest"
           exit 1
         fi
 
@@ -55,14 +55,18 @@ runs:
           *) echo "::error::unsupported runner OS: ${RUNNER_OS}"; exit 1 ;;
         esac
 
-        # The store setup on Windows is the installed program's own, which
-        # releases before the one install.ps1 names do not have.
-        if [ "${RUNNER_OS}" = Windows ] && [ "${INPUT_VERSION}" != latest ]; then
-          oldest=$(sed -n "s/^[$]NovaNixSelfVersion = '\([0-9.]*\)'.*/\1/p" "${GITHUB_ACTION_PATH}/install.ps1")
-          : "${oldest:?install.ps1 names no oldest release}"
+        # The store setup is the installed program's own, which releases before
+        # the one that install.ps1 and install.sh each name do not have.
+        if [ "${INPUT_VERSION}" != latest ]; then
+          if [ "${RUNNER_OS}" = Windows ]; then
+            oldest=$(sed -n "s/^[$]NovaNixSelfVersion = '\([0-9.]*\)'.*/\1/p" "${GITHUB_ACTION_PATH}/install.ps1")
+          else
+            oldest=$(sed -n 's/^self_version=\([0-9.]*\)$/\1/p' "${GITHUB_ACTION_PATH}/install.sh")
+          fi
+          : "${oldest:?the installer names no oldest release}"
           version=${INPUT_VERSION#v}
           if [ "$(printf '%s\n%s\n' "${oldest}" "${version}" | sort -V | head -n 1)" != "${oldest}" ]; then
-            echo "::error::nova-nix ${version} has no self commands: install a release before ${oldest} with v1.9.2 of Novavero-AI/install-nova-nix"
+            echo "::error::nova-nix ${version} cannot set up the store: install a release before ${oldest} with v1.9.2 of Novavero-AI/install-nova-nix"
             exit 1
           fi
         fi
@@ -188,15 +192,16 @@ runs:
         echo "bin-dir=${root}/bin" >> "${GITHUB_OUTPUT}"
         echo "archive=${archive}" >> "${GITHUB_OUTPUT}"
 
-    # The store is set up alone, with every check that it is this user's:
-    # nova-nix stays under RUNNER_TEMP, and PATH goes through GITHUB_PATH
-    # rather than the user Path or the runner's shell startup files. The
-    # installer that ships beside this file does it on Linux and macOS, and
-    # the unpacked release itself on Windows.
+    # The store is set up alone, with every check that it is this user's, by
+    # the unpacked release: nova-nix stays under RUNNER_TEMP, and PATH goes
+    # through GITHUB_PATH rather than the user Path or the runner's shell
+    # startup files.
     - name: Set up the store
       if: runner.os != 'Windows'
       shell: bash
-      run: sh "${GITHUB_ACTION_PATH}/install.sh" --store-only --yes
+      env:
+        BIN_DIR: ${{ steps.install.outputs.bin-dir }}
+      run: '"${BIN_DIR}/nova-nix" self install --store-only --yes'
 
     - name: Set up the store
       if: runner.os == 'Windows'
