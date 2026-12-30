@@ -23,29 +23,29 @@ runner, and what each build needs to run is in
 
 The action's download steps use `bash`, `curl`, `awk`, `sha256sum` or
 `shasum`, and `tar` (`7z` on Windows). On Linux and macOS the store setup uses
-`sudo`, which must not ask for a password unless `/nix` is already yours.
+`sudo` where there is something to set up, and it must not ask for a password.
 GitHub's hosted runners have these.
 
 ## Inputs
 
 | Name | Description | Required | Default |
 | --- | --- | --- | --- |
-| `version` | The release to install, with or without a leading `v`, such as `0.26.0.0`, or `latest` for the most recent release. On Windows, 0.26.0.0 or later | No | `latest` |
+| `version` | The release to install, with or without a leading `v`, such as `0.27.0.0`, or `latest` for the most recent release. 0.26.0.0 or later on Windows, 0.27.0.0 or later on Linux and macOS | No | `latest` |
 
 A `version` that is neither `latest` nor a release number fails the step
 before anything is downloaded. One that names no release, or a release
 without the archive for the runner, fails the step at the download with an
-error that says so. On a Windows runner, a release before 0.26.0.0 fails the
-step before the download: the store there is set up by the release itself,
-which needs its `self` commands. Use `Novavero-AI/install-nova-nix@v1.9.2` for
-one.
+error that says so. A release before 0.26.0.0 on a Windows runner, or before
+0.27.0.0 on a Linux or macOS runner, fails the step before the download: the
+store is set up by the release itself. Use
+`Novavero-AI/install-nova-nix@v1.9.2` for one.
 
 To pin a release:
 
 ```yaml
 - uses: Novavero-AI/install-nova-nix@v1
   with:
-    version: 0.26.0.0
+    version: 0.27.0.0
 ```
 
 `latest` is read when the step runs. The action downloads the archive and the
@@ -81,8 +81,9 @@ you add to a profile. It edits no shell startup file and no user `Path`.
 The action sets up the store where nova-nix looks for it, `/nix` on Linux and
 macOS and `C:\nix` on Windows, so a command needs no `--store` flag except
 where upstream Nix already manages `/nix/store`. If a `/nix` that is not yours
-holds anything, the step fails and leaves it as it was. The store's checks are
-in [the README](../../README.md#the-store).
+holds anything, the step fails and leaves it as it was. The release sets the
+store up with
+[`self install --store-only`](https://novavero.ai/docs/nova-nix/cli#self-install).
 
 ## Install on every runner
 
