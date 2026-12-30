@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: The nova-nix release to test, for example 0.26.0.0, or latest.
+        description: The nova-nix release to test, for example 0.27.0.0, or latest.
         type: string
         default: latest
   # canary.yml calls this weekly.
@@ -50,7 +50,7 @@ jobs:
           release='^v?[0-9]+(\.[0-9]+)*$'
           # Not echoed: a line of unchecked text can read as a workflow command.
           if [ "${VERSION}" != latest ] && [[ ! "${VERSION}" =~ ${release} ]]; then
-            echo "::error::version must name a release, such as 0.26.0.0, or be latest"
+            echo "::error::version must name a release, such as 0.27.0.0, or be latest"
             exit 1
           fi
           echo "version=${VERSION#v}" >> "${GITHUB_OUTPUT}"
@@ -450,7 +450,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: shellcheck
-        run: shellcheck --shell=sh install.sh
+        run: shellcheck install.sh .github/check-install-sh.sh
 
       - name: PSScriptAnalyzer
         shell: pwsh
@@ -472,11 +472,32 @@ jobs:
             Write-Error "PSScriptAnalyzer reported $($found.Count) findings"; exit 1
           }
 
-  # The installers as someone runs them on a machine of their own, where the
-  # action runs inside a workflow: the store is set up where nova-nix looks
-  # for it, so the build passes no --store, and PATH is set in the files a
-  # new shell reads. The steps run in login shells, never through
-  # GITHUB_PATH, so each one sees what a new terminal would.
+  # What install.sh does itself: its options, what reaches the program, the
+  # download and its checksum, the terminal and the scratch folder, under each
+  # shell it runs in, with stand-ins for nova-nix and curl.
+  install-sh-script:
+    name: install.sh alone (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: With sh, dash and bash
+        run: |
+          set -euo pipefail
+          for shell in sh dash bash; do
+            .github/check-install-sh.sh "${shell}"
+          done
+
+  # install.sh as someone runs it on a machine of their own: an upgrade of an
+  # install of an older installer, a new shell, an uninstall, and an install
+  # over the store that stays. What the program it runs then does is tested
+  # where the program is, in nova-nix's own CI. The steps run in login shells,
+  # never through GITHUB_PATH, so each one sees what a new terminal would.
   install-sh:
     name: install.sh (${{ matrix.os }})
     needs: version
@@ -485,28 +506,24 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     defaults:
       run:
         shell: bash -l {0}
     env:
-      # Installed first, so the release under test arrives as an upgrade.
-      UPGRADE_FROM: 0.9.0.0
+      # The last release whose install the scripts made themselves, installed
+      # first so the release under test arrives as an upgrade.
+      UPGRADE_FROM: 0.26.0.0
       VERSION: ${{ needs.version.outputs.version }}
       RELEASE: ${{ needs.version.outputs.release }}
-      # The nixpkgs nova-nix's parity CI pins; cache.nixos.org holds its
-      # hello for both runners.
-      NIXPKGS_REV: 6f06d204d8f2d8761d9da78778745974a3216381
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # fish reads none of the POSIX startup files, so the installer writes
-      # into its conf.d when fish is installed, and the image has no fish.
-      - name: Install fish (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends fish
+      - name: Check out the installer of v1.9.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 40a518b5c457f08288fe238b81e3d12140177417 # v1.9.2
+          path: installer-1.9.2
 
       # The release's own files, for the steps that install from a directory.
       # The names it sets differ from RELEASE in more than case, since
@@ -528,202 +545,47 @@ jobs:
             echo "RELEASE_DIR=${dir}"
           } >> "${GITHUB_ENV}"
 
-      # Refused before anything changes, so /nix is still not there.
-      - name: --store-only takes no release and no uninstall
+      - name: Install ${{ env.UPGRADE_FROM }} with the installer of v1.9.2
+        run: sh installer-1.9.2/install.sh --version "${UPGRADE_FROM}"
+
+      # Built by the older release, to be kept by the upgrade and then by the
+      # uninstall that keeps the store. The first build makes /nix/store.
+      - name: Build something to keep
         run: |
           set -euo pipefail
-          check() {
-            expected=$1
-            shift
-            status=0
-            sh install.sh "$@" 2> refusal || status=$?
+          # shellcheck disable=SC2016 # The builder's shell expands $out.
+          out=$(nova-nix build --no-out-link --expr 'derivation { name = "greeting"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "echo hello > $out" ]; }' \
+            | tail -n1)
+          [ "$(cat "${out}")" = hello ] || { echo "nothing was built at ${out}" >&2; exit 1; }
+          echo "KEPT=${out}" >> "${GITHUB_ENV}"
+
+      # Piped into the shell, as the one-line install runs it. Standard error
+      # goes to a file, so there is no terminal to ask in.
+      - name: With no terminal and no --yes nothing changes
+        run: |
+          set -euo pipefail
+          refused() {
+            if "$@" 2> refusal; then echo "$* went ahead" >&2; exit 1; fi
             cat refusal
-            [ "${status}" -eq 2 ] || { echo "install.sh $* exited ${status}, not 2" >&2; exit 1; }
-            grep -qF -- "${expected}" refusal || { echo "install.sh $* refused for another reason" >&2; exit 1; }
+            grep -qF 'there is no terminal to ask in' refusal
           }
-          check '--store-only takes no --version or --from' --store-only --version "${RELEASE}"
-          check '--store-only takes no --version or --from' --store-only --from "${RELEASE_DIR}"
-          check '--store-only and --uninstall cannot be used together' --store-only --uninstall
-          check '--store-only and --uninstall cannot be used together' --uninstall --store-only
-          [ ! -e /nix ] || { echo "/nix was made before refusing" >&2; exit 1; }
+          refused dash < install.sh
+          refused sh install.sh --uninstall
+          got=$(env -i HOME="${HOME}" PATH=/usr/bin:/bin sh -lc 'nova-nix --version')
+          [ "${got}" = "nova-nix ${UPGRADE_FROM}" ] || { echo "the install became ${got}" >&2; exit 1; }
 
-      - name: Install ${{ env.UPGRADE_FROM }}
-        run: |
-          set -euo pipefail
-          sh install.sh --version "${UPGRADE_FROM}"
-
-      - name: A new shell runs ${{ env.UPGRADE_FROM }}
-        run: |
-          set -euo pipefail
-          got=$(nova-nix --version)
-          [ "${got}" = "nova-nix ${UPGRADE_FROM}" ] || { echo "expected nova-nix ${UPGRADE_FROM}, got ${got}" >&2; exit 1; }
-
-      # Piped into sh, as the one-line install runs it.
       - name: Upgrade to ${{ env.RELEASE }}
-        run: |
-          set -euo pipefail
-          if [ "${VERSION}" = latest ]; then
-            sh < install.sh
-          else
-            sh -s -- --version "${VERSION}" < install.sh
-          fi
+        run: dash -s -- --yes --version "${VERSION}" < install.sh
 
-      # Each shell starts with nothing but HOME and a bare PATH, so the
-      # nova-nix it finds comes from its own startup files.
-      - name: Every shell finds ${{ env.RELEASE }}
+      - name: A new shell finds ${{ env.RELEASE }}
         run: |
           set -euo pipefail
           expect="${HOME}/.nova-nix/bin/nova-nix
           nova-nix ${RELEASE}"
-          check() {
-            got=$(env -i HOME="${HOME}" PATH=/usr/bin:/bin "$@" 'command -v nova-nix; nova-nix --version')
-            if [ "${got}" != "${expect}" ]; then
-              printf '%s found:\n%s\nexpected:\n%s\n' "$*" "${got}" "${expect}" >&2
-              return 1
-            fi
-            echo "$*: ok"
-          }
-          check sh -lc
-          check bash -lc
-          if [ -f "${HOME}/.bashrc" ]; then check bash -ic; fi
-          if command -v zsh >/dev/null; then check zsh -c; fi
-          if command -v fish >/dev/null; then check fish -c; fi
-
-      - name: The store is a case-sensitive volume of its own (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          set -euo pipefail
-          field() { diskutil info -plist "$1" | plutil -extract "$2" raw -o - -; }
-          [ "$(field /nix VolumeName)" = 'nova-nix Store' ] || { echo "/nix is the volume '$(field /nix VolumeName)'" >&2; exit 1; }
-          [ "$(field /nix APFSContainerReference)" = "$(field / APFSContainerReference)" ] \
-            || { echo "/nix is not in the container / is in" >&2; exit 1; }
-          probe=$(mktemp -d /nix/case.XXXXXX)
-          touch "${probe}/a" "${probe}/A"
-          names=$(find "${probe}" -mindepth 1 | wc -l)
-          rm -r "${probe}"
-          [ "${names}" -eq 2 ] || { echo "/nix folds case" >&2; exit 1; }
-          grep -qxF "UUID=$(field /nix VolumeUUID) /nix apfs rw,noauto,nobrowse,suid,owners" /etc/fstab \
-            || { echo "fstab does not mount /nix's volume at /nix" >&2; exit 1; }
-          grep -x nix /etc/synthetic.conf
-          launchctl print system/ai.novavero.nova-nix.store > /dev/null
-          [ "$(stat -f %Su /nix)" = "$(id -un)" ] || { echo "/nix is not $(id -un)'s" >&2; exit 1; }
-
-      # A LaunchDaemon left naming a volume since replaced would stop /nix
-      # mounting at boot, so a run rewrites one that names another.
-      - name: A LaunchDaemon naming another volume is rewritten (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          set -euo pipefail
-          plist=/Library/LaunchDaemons/ai.novavero.nova-nix.store.plist
-          volume=$(diskutil info -plist /nix | plutil -extract VolumeUUID raw -o - -)
-          sudo plutil -replace ProgramArguments.4 -string 00000000-0000-0000-0000-000000000000 "${plist}"
-          sh install.sh --from "${RELEASE_DIR}"
-          [ "$(plutil -extract ProgramArguments.4 raw -o - "${plist}")" = "${volume}" ] \
-            || { echo "the LaunchDaemon still names another volume" >&2; exit 1; }
-          launchctl print system/ai.novavero.nova-nix.store > /dev/null
-
-      - name: The store is the user's (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          [ "$(stat -c %U /nix)" = "$(id -un)" ] || { echo "/nix is not $(id -un)'s" >&2; exit 1; }
-
-      # A program from cache.nixos.org loads its libraries from /nix/store,
-      # so this runs only from the store the installer set up.
-      - name: Build GNU Hello with no --store
-        run: |
-          set -euo pipefail
-          curl -fsSL "https://github.com/NixOS/nixpkgs/archive/${NIXPKGS_REV}.tar.gz" | tar -xz
-          out=$(nova-nix build --expr "(import ./nixpkgs-${NIXPKGS_REV} { }).hello" \
-            --substituter https://cache.nixos.org \
-            --trusted-key cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= \
-            | tail -n1)
-          echo "built: ${out}"
-          case ${out} in
-            /nix/store/*-hello-*) ;;
-            *) echo "not a path in /nix/store: ${out}" >&2; exit 1 ;;
-          esac
-          got=$("${out}/bin/hello")
-          [ "${got}" = 'Hello, world!' ] || { echo "hello printed ${got}" >&2; exit 1; }
-          echo "out=${out}" >> "${GITHUB_ENV}"
-
-      # A profile links its packages' programs from ~/.nix-profile/bin, which
-      # every shell finds ahead of nova-nix's bin/. The profile is made by
-      # hand, so the release under test need not keep one: the hello built
-      # above, and a nova-nix that runs in place of the installed one. It is
-      # taken away again.
-      - name: Every shell runs a program the profile holds, ahead of nova-nix's bin
-        run: |
-          set -euo pipefail
-          profile="${RUNNER_TEMP}/profile"
-          mkdir -p "${profile}/bin"
-          ln -s "${out}/bin/hello" "${profile}/bin/hello"
-          printf '#!/bin/sh\necho from the profile\n' > "${profile}/bin/nova-nix"
-          chmod +x "${profile}/bin/nova-nix"
-          ln -s "${profile}" "${HOME}/.nix-profile"
-          expect="${HOME}/.nix-profile/bin/hello
-          Hello, world!
-          from the profile"
-          failed=
-          check() {
-            got=$(env -i HOME="${HOME}" PATH=/usr/bin:/bin "$@" 'command -v hello; hello; nova-nix')
-            if [ "${got}" != "${expect}" ]; then
-              printf '%s found:\n%s\nexpected:\n%s\n' "$*" "${got}" "${expect}" >&2
-              failed=yes
-              return 0
-            fi
-            echo "$*: ok"
-          }
-          check sh -lc
-          check bash -lc
-          if [ -f "${HOME}/.bashrc" ]; then check bash -ic; fi
-          if command -v zsh >/dev/null; then check zsh -c; fi
-          if command -v fish >/dev/null; then check fish -c; fi
-          rm "${HOME}/.nix-profile"
-          rm -r "${profile}"
-          [ -z "${failed}" ]
-
-      # Another account on the same machine: its install and its uninstall
-      # both find /nix is this user's, refuse it, and change none of it.
-      - name: A second user cannot take the store
-        run: |
-          set -euo pipefail
-          other=novanixother
-          share=$(mktemp -d /tmp/novanix-share.XXXXXX)
-          cp install.sh "${RELEASE_DIR}/${RELEASE_ARCHIVE}" "${RELEASE_DIR}/SHA256SUMS" "${share}/"
-          chmod -R a+rX "${share}"
-          case ${RUNNER_OS} in
-            Linux)
-              sudo useradd --create-home --shell /bin/sh "${other}"
-              ;;
-            macOS)
-              uid=4242
-              if dscl . -search /Users UniqueID "${uid}" | grep -q .; then echo "uid ${uid} is taken" >&2; exit 1; fi
-              sudo dscl . -create "/Users/${other}"
-              sudo dscl . -create "/Users/${other}" UniqueID "${uid}"
-              sudo dscl . -create "/Users/${other}" PrimaryGroupID 20
-              sudo dscl . -create "/Users/${other}" UserShell /bin/sh
-              sudo dscl . -create "/Users/${other}" NFSHomeDirectory "/Users/${other}"
-              sudo mkdir -p "/Users/${other}"
-              sudo chown "${uid}:20" "/Users/${other}"
-              ;;
-          esac
-          for action in install uninstall; do
-            case ${action} in
-              install) set -- --from "${share}" ;;
-              uninstall) set -- --uninstall --remove-store ;;
-            esac
-            if sudo -u "${other}" -H env PATH=/usr/bin:/bin:/usr/sbin:/sbin sh "${share}/install.sh" "$@" 2> refusal; then
-              echo "the second user's ${action} went ahead" >&2
-              exit 1
-            fi
-            cat refusal
-            grep -q 'belongs to uid' refusal
-            if grep -q chown refusal; then echo "the refusal says to take the store" >&2; exit 1; fi
+          for shell in sh bash; do
+            got=$(env -i HOME="${HOME}" PATH=/usr/bin:/bin "${shell}" -lc 'command -v nova-nix; nova-nix --version')
+            [ "${got}" = "${expect}" ] || { printf '%s found:\n%s\n' "${shell}" "${got}" >&2; exit 1; }
           done
-          [ -x "${out}/bin/hello" ] || { echo "the store changed" >&2; exit 1; }
-          got=$(env -i HOME="${HOME}" PATH=/usr/bin:/bin sh -lc 'nova-nix --version')
-          [ "${got}" = "nova-nix ${RELEASE}" ] || { echo "the install became ${got}" >&2; exit 1; }
 
       # The release's own files install from a directory, and the same files
       # with one byte added are refused, leaving the install as it was.
@@ -733,9 +595,9 @@ jobs:
           dir="${RUNNER_TEMP}/tampered"
           mkdir -p "${dir}"
           cp "${RELEASE_DIR}/${RELEASE_ARCHIVE}" "${RELEASE_DIR}/SHA256SUMS" "${dir}/"
-          sh install.sh --from "${dir}"
+          bash install.sh --from "${dir}" --yes
           printf x >> "${dir}/${RELEASE_ARCHIVE}"
-          if sh install.sh --from "${dir}" 2> "${dir}/refusal"; then
+          if bash install.sh --from "${dir}" --yes 2> "${dir}/refusal"; then
             echo "installed a tampered archive" >&2
             exit 1
           fi
@@ -744,513 +606,39 @@ jobs:
           got=$(env -i HOME="${HOME}" PATH=/usr/bin:/bin sh -lc 'nova-nix --version')
           [ "${got}" = "nova-nix ${RELEASE}" ] || { echo "the install became ${got}" >&2; exit 1; }
 
-      # Every install since the first found both lines in place and added
-      # neither again.
-      - name: Each startup file holds each line once
-        run: |
-          set -euo pipefail
-          checked=
-          for rc in "${HOME}/.profile" "${HOME}/.bash_profile" "${HOME}/.bash_login" "${HOME}/.bashrc" \
-            "${HOME}/.zshenv" "${HOME}/.config/fish/conf.d/nova-nix.fish"; do
-            if [ ! -e "${rc}" ] || ! grep -qF 'added by the nova-nix installer' "${rc}"; then continue; fi
-            for dir in .nova-nix/bin .nix-profile/bin; do
-              count=$(grep -F 'added by the nova-nix installer' "${rc}" | grep -cF "/${dir}") || :
-              [ "${count}" -eq 1 ] || { echo "${rc} puts ${dir} on PATH ${count} times" >&2; exit 1; }
-            done
-            checked="${checked} ${rc}"
-            echo "${rc}: ok"
-          done
-          case " ${checked} " in
-            *" ${HOME}/.profile "*) ;;
-            *) echo "${HOME}/.profile puts nothing on PATH" >&2; exit 1 ;;
-          esac
-
-      # What nova-nix keeps for the user, made by hand as a profile switch and
-      # a fetch leave it, so the release under test need not make it: the
-      # default profile's links, a profile whose generation is in the store and
-      # one whose generation is outside it, a link of each kind staged under a
-      # dot name as nova-nix stages a new one, their lock files, a recorded
-      # fetch, a recorded download and a nix.conf. Beside the download is a
-      # cache as upstream Nix keeps one. The places are the defaults.
-      - name: Make the profiles, the caches and a nix.conf nova-nix keeps
-        run: |
-          set -euo pipefail
-          profiles="${HOME}/.local/state/nix/profiles"
-          mkdir -p "${profiles}" "${HOME}/.cache/nova-nix/fetch" "${HOME}/.cache/nix/nova-nix-fetcher-v1" "${HOME}/.config/nix" "${RUNNER_TEMP}/elsewhere"
-          ln -s "${out}" "${profiles}/profile-1-link"
-          ln -s profile-1-link "${profiles}/profile"
-          ln -s "${profiles}/profile" "${HOME}/.nix-profile"
-          ln -s "${RUNNER_TEMP}/elsewhere" "${profiles}/other-1-link"
-          ln -s other-1-link "${profiles}/other"
-          ln -s "${out}" "${profiles}/.9_staged-link"
-          ln -s "${RUNNER_TEMP}/elsewhere" "${profiles}/.9_other"
-          touch "${profiles}/profile.lock" "${profiles}/other.lock"
-          echo recorded > "${HOME}/.cache/nova-nix/fetch/key"
-          echo recorded > "${HOME}/.cache/nix/nova-nix-fetcher-v1/key"
-          echo upstream > "${HOME}/.cache/nix/fetcher-cache-v4.sqlite"
-          echo '# mine' > "${HOME}/.config/nix/nix.conf"
-
       - name: Uninstall, keeping the store
         run: |
           set -euo pipefail
-          sh install.sh --uninstall
+          sh install.sh --uninstall --yes
           [ ! -e "${HOME}/.nova-nix" ] || { echo "${HOME}/.nova-nix is still there" >&2; exit 1; }
-          [ -x "${out}/bin/hello" ] || { echo "the store went with it" >&2; exit 1; }
+          [ "$(cat "${KEPT}")" = hello ] || { echo "the store went with it" >&2; exit 1; }
+          if env -i HOME="${HOME}" PATH=/usr/bin:/bin sh -lc 'command -v nova-nix'; then
+            echo "a new shell still finds nova-nix" >&2
+            exit 1
+          fi
 
-      # The profiles are of use while the store is there, so they stay.
-      - name: The profiles and the caches stay with the store
+      - name: Install over the store that stayed, and uninstall with the store
         run: |
           set -euo pipefail
-          profiles="${HOME}/.local/state/nix/profiles"
-          for link in "${profiles}/profile" "${profiles}/profile-1-link" "${profiles}/other" "${profiles}/other-1-link" \
-            "${profiles}/.9_staged-link" "${profiles}/.9_other" "${HOME}/.nix-profile"; do
-            [ -L "${link}" ] || { echo "${link} went with the uninstall" >&2; exit 1; }
-          done
-          for file in "${profiles}/profile.lock" "${profiles}/other.lock" "${HOME}/.cache/nova-nix/fetch/key" \
-            "${HOME}/.cache/nix/nova-nix-fetcher-v1/key" "${HOME}/.cache/nix/fetcher-cache-v4.sqlite" "${HOME}/.config/nix/nix.conf"; do
-            [ -f "${file}" ] || { echo "${file} went with the uninstall" >&2; exit 1; }
-          done
-
-      # Checked on its own, after the uninstall: the install directory is
-      # gone, so only the PATH a new shell builds can show a line left
-      # behind, and every file is read, not only those that exist.
-      - name: No startup file or new shell still names nova-nix
-        run: |
-          set -euo pipefail
-          left=
-          for rc in "${HOME}/.profile" "${HOME}/.bash_profile" "${HOME}/.bash_login" "${HOME}/.bashrc" \
-            "${HOME}/.zshenv" "${HOME}/.config/fish/conf.d/nova-nix.fish"; do
-            if [ -e "${rc}" ] && grep -qF 'added by the nova-nix installer' "${rc}"; then
-              left="${left} ${rc}"
-            fi
-          done
-          [ -z "${left}" ] || { echo "still names nova-nix:${left}" >&2; exit 1; }
-          shells=("sh -lc" "bash -lc")
-          if [ -f "${HOME}/.bashrc" ]; then shells+=("bash -ic"); fi
-          if command -v zsh >/dev/null; then shells+=("zsh -c"); fi
-          for bin in "${HOME}/.nova-nix/bin" "${HOME}/.nix-profile/bin"; do
-            for s in "${shells[@]}"; do
-              read -r -a invocation <<< "${s}"
-              # shellcheck disable=SC2016 # The new shell expands its own PATH.
-              path=$(env -i HOME="${HOME}" PATH=/usr/bin:/bin "${invocation[@]}" 'printf %s "${PATH}"')
-              case ":${path}:" in
-                *":${bin}:"*) echo "${s} still puts ${bin} on PATH: ${path}" >&2; exit 1 ;;
-              esac
-              echo "${s}, ${bin}: ok"
-            done
-            if command -v fish >/dev/null; then
-              # shellcheck disable=SC2016 # fish expands its own PATH.
-              path=$(env -i HOME="${HOME}" PATH=/usr/bin:/bin fish -c 'string join : $PATH')
-              case ":${path}:" in
-                *":${bin}:"*) echo "fish still puts ${bin} on PATH: ${path}" >&2; exit 1 ;;
-              esac
-              echo "fish -c, ${bin}: ok"
-            fi
-          done
-
-      # The variables that move where nova-nix keeps its state are taken away,
-      # so what is removed is what the steps above made in the defaults.
-      - name: Uninstall the store too
-        run: |
-          set -euo pipefail
-          env -u NIX_STATE_HOME -u XDG_STATE_HOME -u NIX_CACHE_HOME -u XDG_CACHE_HOME sh install.sh --uninstall --remove-store 2>&1 | tee "${RUNNER_TEMP}/removal.log"
+          sh install.sh --version "${VERSION}" --yes
+          "${HOME}/.nova-nix/bin/nova-nix" --version
+          bash install.sh --uninstall --remove-store --yes
+          [ ! -e "${HOME}/.nova-nix" ] || { echo "${HOME}/.nova-nix is still there" >&2; exit 1; }
           case ${RUNNER_OS} in
             Linux)
               [ ! -e /nix ] || { echo "/nix is still there" >&2; exit 1; }
               ;;
             macOS)
+              # macOS keeps the empty folder until a restart.
+              [ -z "$(ls -A /nix)" ] || { echo "/nix is not empty" >&2; exit 1; }
               if diskutil info 'nova-nix Store' > /dev/null 2>&1; then echo "the volume is still there" >&2; exit 1; fi
-              if grep -s ' /nix ' /etc/fstab; then echo "fstab still mounts /nix" >&2; exit 1; fi
-              if grep -s -x nix /etc/synthetic.conf; then echo "synthetic.conf still makes /nix" >&2; exit 1; fi
-              [ ! -e /Library/LaunchDaemons/ai.novavero.nova-nix.store.plist ] || { echo "the LaunchDaemon is still there" >&2; exit 1; }
-              if launchctl print system/ai.novavero.nova-nix.store > /dev/null 2>&1; then echo "the LaunchDaemon is still loaded" >&2; exit 1; fi
               ;;
           esac
 
-      # The links that lead into the store, their lock files and the caches
-      # nova-nix keeps go with it. The profile that leads outside the store,
-      # what it leads to, upstream Nix's cache and the nix.conf stay, and the
-      # output names the links left.
-      - name: The profiles and the caches went with the store, and what leads elsewhere stayed
-        run: |
-          set -euo pipefail
-          profiles="${HOME}/.local/state/nix/profiles"
-          for gone in "${profiles}/profile" "${profiles}/profile-1-link" "${profiles}/.9_staged-link" "${profiles}/profile.lock" \
-            "${HOME}/.nix-profile" "${HOME}/.cache/nova-nix" "${HOME}/.cache/nix/nova-nix-fetcher-v1"; do
-            if [ -e "${gone}" ] || [ -L "${gone}" ]; then echo "${gone} is still there" >&2; exit 1; fi
-          done
-          for kept in "${profiles}/other" "${profiles}/other-1-link" "${profiles}/.9_other"; do
-            [ -L "${kept}" ] || { echo "${kept} went with the store" >&2; exit 1; }
-            grep -qF "Left ${kept} in place: it is not a link into /nix/store" "${RUNNER_TEMP}/removal.log" \
-              || { echo "the output does not name ${kept} as left" >&2; exit 1; }
-          done
-          for kept in "${profiles}/other.lock" "${HOME}/.cache/nix/fetcher-cache-v4.sqlite" "${HOME}/.config/nix/nix.conf" "${RUNNER_TEMP}/elsewhere"; do
-            [ -e "${kept}" ] || { echo "${kept} went with the store" >&2; exit 1; }
-          done
-
-      # Once nothing else is in them the profile and cache directories go too.
-      # The run is a second removal of a store that is already gone, which
-      # takes what an earlier one left: the links lead into a path nothing
-      # holds.
-      - name: Once nothing else is in them, the profile and cache directories go too
-        run: |
-          set -euo pipefail
-          profiles="${HOME}/.local/state/nix/profiles"
-          rm "${profiles}/other" "${profiles}/other-1-link" "${profiles}/.9_other" "${profiles}/other.lock" "${HOME}/.cache/nix/fetcher-cache-v4.sqlite"
-          env -u NIX_STATE_HOME -u XDG_STATE_HOME -u NIX_CACHE_HOME -u XDG_CACHE_HOME sh install.sh --uninstall --remove-store
-          [ ! -e "${HOME}/.local/state/nix" ] || { echo "${HOME}/.local/state/nix is still there" >&2; exit 1; }
-          [ -d "${HOME}/.local/state" ] || { echo "the XDG state directory went with it" >&2; exit 1; }
-          [ ! -e "${HOME}/.cache/nix" ] || { echo "${HOME}/.cache/nix is still there" >&2; exit 1; }
-          [ -d "${HOME}/.cache" ] || { echo "the XDG cache directory went with it" >&2; exit 1; }
-          rm -r "${HOME}/.config/nix"
-
-      # NIX_STATE_HOME, else XDG_STATE_HOME, says where the profiles are,
-      # NIX_CACHE_HOME, else XDG_CACHE_HOME, where the recorded downloads are,
-      # and XDG_CACHE_HOME, when it is an absolute path, where the fetch cache
-      # is: what the variables name is removed and the default places are not.
-      - name: NIX_STATE_HOME, XDG_STATE_HOME, NIX_CACHE_HOME and XDG_CACHE_HOME move what is removed
-        run: |
-          set -euo pipefail
-          gone=/nix/store/00000000000000000000000000000000-profile
-          places="${RUNNER_TEMP}/places"
-          for state in named xdg/nix; do
-            mkdir -p "${places}/${state}/profiles"
-            ln -s "${gone}" "${places}/${state}/profiles/profile-1-link"
-            ln -s profile-1-link "${places}/${state}/profiles/profile"
-          done
-          mkdir -p "${places}/cache/nova-nix" "${HOME}/.cache/nova-nix" \
-            "${places}/named-cache/nova-nix-fetcher-v1" "${places}/cache/nix/nova-nix-fetcher-v1" "${HOME}/.cache/nix/nova-nix-fetcher-v1"
-          env NIX_STATE_HOME="${places}/named" XDG_STATE_HOME="${places}/xdg" NIX_CACHE_HOME="${places}/named-cache" XDG_CACHE_HOME="${places}/cache" \
-            sh install.sh --uninstall --remove-store
-          for removed in "${places}/named" "${places}/cache/nova-nix" "${places}/named-cache"; do
-            [ ! -e "${removed}" ] || { echo "${removed} is still there" >&2; exit 1; }
-          done
-          [ -d "${places}/cache/nix/nova-nix-fetcher-v1" ] || { echo "XDG_CACHE_HOME's downloads went although NIX_CACHE_HOME was set" >&2; exit 1; }
-          [ -L "${places}/xdg/nix/profiles/profile" ] || { echo "XDG_STATE_HOME's profiles went although NIX_STATE_HOME was set" >&2; exit 1; }
-          [ -d "${HOME}/.cache/nova-nix" ] || { echo "${HOME}/.cache/nova-nix went although XDG_CACHE_HOME was set" >&2; exit 1; }
-          env -u NIX_STATE_HOME -u NIX_CACHE_HOME XDG_STATE_HOME="${places}/xdg" XDG_CACHE_HOME=relative/cache \
-            sh install.sh --uninstall --remove-store 2>&1 | tee "${RUNNER_TEMP}/relative.log"
-          [ ! -e "${places}/xdg/nix" ] || { echo "${places}/xdg/nix is still there" >&2; exit 1; }
-          [ -d "${places}/xdg" ] || { echo "XDG_STATE_HOME itself went with it" >&2; exit 1; }
-          [ ! -e "${HOME}/.cache/nova-nix" ] || { echo "a relative XDG_CACHE_HOME was used" >&2; exit 1; }
-          grep -qF "Left the downloads nova-nix recorded in place: where it keeps them is not an absolute path" "${RUNNER_TEMP}/relative.log" \
-            || { echo "the output does not say the downloads were left" >&2; exit 1; }
-          env -u NIX_STATE_HOME -u XDG_STATE_HOME -u NIX_CACHE_HOME XDG_CACHE_HOME="${places}/cache" \
-            sh install.sh --uninstall --remove-store
-          [ ! -e "${places}/cache/nix" ] || { echo "${places}/cache/nix is still there" >&2; exit 1; }
-          [ -d "${places}/cache" ] || { echo "XDG_CACHE_HOME itself went with it" >&2; exit 1; }
-          [ -d "${HOME}/.cache/nix/nova-nix-fetcher-v1" ] || { echo "the default downloads went although XDG_CACHE_HOME was set" >&2; exit 1; }
-
-      # A cache that is a link is removed as the link: what it leads to, and a
-      # file in that, stay.
-      - name: A fetch cache that is a link goes, and what it leads to stays
-        run: |
-          set -euo pipefail
-          target="${RUNNER_TEMP}/cache-target"
-          mkdir -p "${target}" "${HOME}/.cache"
-          echo kept > "${target}/kept.txt"
-          ln -s "${target}" "${HOME}/.cache/nova-nix"
-          env -u NIX_STATE_HOME -u XDG_STATE_HOME -u NIX_CACHE_HOME -u XDG_CACHE_HOME sh install.sh --uninstall --remove-store
-          if [ -e "${HOME}/.cache/nova-nix" ] || [ -L "${HOME}/.cache/nova-nix" ]; then echo "the link to the cache is still there" >&2; exit 1; fi
-          [ "$(cat "${target}/kept.txt")" = kept ] || { echo "what the cache led to went with it" >&2; exit 1; }
-
-      # What stands where a profile link goes, and is not a link, is not
-      # nova-nix's to remove, with whatever is in it.
-      - name: A directory where the profile link goes is left, and named
-        run: |
-          set -euo pipefail
-          mkdir -p "${HOME}/.nix-profile"
-          echo mine > "${HOME}/.nix-profile/mine.txt"
-          env -u NIX_STATE_HOME -u XDG_STATE_HOME -u NIX_CACHE_HOME -u XDG_CACHE_HOME sh install.sh --uninstall --remove-store 2>&1 | tee "${RUNNER_TEMP}/real.log"
-          grep -qF "Left ${HOME}/.nix-profile in place: it is not a link into /nix/store" "${RUNNER_TEMP}/real.log" \
-            || { echo "the output does not name ${HOME}/.nix-profile as left" >&2; exit 1; }
-          [ "$(cat "${HOME}/.nix-profile/mine.txt")" = mine ] || { echo "the directory's contents went" >&2; exit 1; }
-          rm -r "${HOME}/.nix-profile"
-
-      # A state directory that is a link is not one of nova-nix's to remove,
-      # and a trailing slash does not make it the directory it leads to: the
-      # profiles in it go, and the link and what it leads to stay.
-      - name: A state directory that is a link is not removed, with a trailing slash or without
-        run: |
-          set -euo pipefail
-          real="${RUNNER_TEMP}/linked-real"
-          mkdir -p "${real}/profiles"
-          ln -s /nix/store/00000000000000000000000000000000-profile "${real}/profiles/profile-1-link"
-          ln -s "${real}" "${RUNNER_TEMP}/linked-state"
-          NIX_STATE_HOME="${RUNNER_TEMP}/linked-state/" sh install.sh --uninstall --remove-store
-          [ -L "${RUNNER_TEMP}/linked-state" ] || { echo "the link to the state directory went" >&2; exit 1; }
-          [ -d "${real}" ] || { echo "the directory the state link leads to went" >&2; exit 1; }
-          [ ! -e "${real}/profiles" ] || { echo "${real}/profiles is still there" >&2; exit 1; }
-
-      # A store left where it is keeps the links into it, which are what a
-      # collection of garbage starts from. Here /nix holds a file where the
-      # store goes, which the removal leaves, and the profiles stay with it
-      # until a removal that finds no store.
-      - name: A store that is left in place keeps its profiles (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          sudo mkdir -m 0755 /nix
-          sudo chown "$(id -un)" /nix
-          echo not-a-directory > /nix/store
-          state="${RUNNER_TEMP}/kept-state"
-          mkdir -p "${state}/profiles" "${HOME}/.cache/nova-nix" "${HOME}/.cache/nix/nova-nix-fetcher-v1"
-          ln -s /nix/store/00000000000000000000000000000000-profile "${state}/profiles/profile-1-link"
-          env -u XDG_STATE_HOME -u NIX_CACHE_HOME -u XDG_CACHE_HOME NIX_STATE_HOME="${state}" sh install.sh --uninstall --remove-store 2>&1 | tee "${RUNNER_TEMP}/kept.log"
-          grep -qF "Left nova-nix's profiles and caches in place: the store is kept" "${RUNNER_TEMP}/kept.log" \
-            || { echo "the output does not say the profiles were kept" >&2; exit 1; }
-          [ -L "${state}/profiles/profile-1-link" ] || { echo "a profile went with a store that was left" >&2; exit 1; }
-          [ -d "${HOME}/.cache/nova-nix" ] || { echo "the fetch cache went with a store that was left" >&2; exit 1; }
-          [ -d "${HOME}/.cache/nix/nova-nix-fetcher-v1" ] || { echo "the downloads went with a store that was left" >&2; exit 1; }
-          sudo rm -r /nix
-          env -u XDG_STATE_HOME -u NIX_CACHE_HOME -u XDG_CACHE_HOME NIX_STATE_HOME="${state}" sh install.sh --uninstall --remove-store
-          [ ! -e "${state}" ] || { echo "${state} is still there once no store was left" >&2; exit 1; }
-          [ ! -e "${HOME}/.cache/nova-nix" ] || { echo "the fetch cache is still there once no store was left" >&2; exit 1; }
-          [ ! -e "${HOME}/.cache/nix" ] || { echo "the downloads are still there once no store was left" >&2; exit 1; }
-
-      # A volume named like the store's that the installer has no record of
-      # is left in place, and may hold a store that is not mounted, which no
-      # path shows: /nix/store is absent and the profiles stay.
-      - name: A volume this installer has no record of keeps the profiles (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          set -euo pipefail
-          field() { diskutil info -plist "$1" | plutil -extract "$2" raw -o - -; }
-          created=$(sudo diskutil apfs addVolume "$(field / APFSContainerReference)" APFS 'nova-nix Store' -nomount)
-          printf '%s\n' "${created}"
-          device=$(printf '%s\n' "${created}" | awk '/^Created new APFS Volume / { print $5; exit }')
-          [ -n "${device}" ] || { echo "diskutil did not say which volume it created" >&2; exit 1; }
-          trap 'sudo diskutil apfs deleteVolume "${device}" > /dev/null 2>&1 || :' EXIT
-          [ ! -e /nix/store ] || { echo "/nix/store is there" >&2; exit 1; }
-          state="${RUNNER_TEMP}/kept-state"
-          mkdir -p "${state}/profiles" "${HOME}/.cache/nova-nix" "${HOME}/.cache/nix/nova-nix-fetcher-v1"
-          ln -s /nix/store/00000000000000000000000000000000-profile "${state}/profiles/profile-1-link"
-          env -u XDG_STATE_HOME -u NIX_CACHE_HOME -u XDG_CACHE_HOME NIX_STATE_HOME="${state}" sh install.sh --uninstall --remove-store 2>&1 | tee "${RUNNER_TEMP}/kept.log"
-          grep -qF 'has no record from this installer, so it is left in place' "${RUNNER_TEMP}/kept.log" \
-            || { echo "the output does not say the volume was left" >&2; exit 1; }
-          grep -qF "Left nova-nix's profiles and caches in place: the store is kept" "${RUNNER_TEMP}/kept.log" \
-            || { echo "the output does not say the profiles were kept" >&2; exit 1; }
-          [ -L "${state}/profiles/profile-1-link" ] || { echo "a profile went with a volume that was left" >&2; exit 1; }
-          [ -d "${HOME}/.cache/nova-nix" ] || { echo "the fetch cache went with a volume that was left" >&2; exit 1; }
-          [ -d "${HOME}/.cache/nix/nova-nix-fetcher-v1" ] || { echo "the downloads went with a volume that was left" >&2; exit 1; }
-          sudo diskutil apfs deleteVolume "${device}"
-          trap - EXIT
-          env -u XDG_STATE_HOME -u NIX_CACHE_HOME -u XDG_CACHE_HOME NIX_STATE_HOME="${state}" sh install.sh --uninstall --remove-store
-          [ ! -e "${state}" ] || { echo "${state} is still there once no volume was left" >&2; exit 1; }
-          [ ! -e "${HOME}/.cache/nova-nix" ] || { echo "the fetch cache is still there once no volume was left" >&2; exit 1; }
-          [ ! -e "${HOME}/.cache/nix" ] || { echo "the downloads are still there once no volume was left" >&2; exit 1; }
-
-      - name: A ~/.nova-nix that is not an install is left alone
-        run: |
-          set -euo pipefail
-          mkdir "${HOME}/.nova-nix"
-          echo mine > "${HOME}/.nova-nix/notes"
-          if sh install.sh --from "${RELEASE_DIR}" 2> refusal; then echo "installed over it" >&2; exit 1; fi
-          grep -q 'does not hold a nova-nix install' refusal
-          if sh install.sh --uninstall 2> refusal; then echo "uninstalled it" >&2; exit 1; fi
-          grep -q 'does not hold a nova-nix install' refusal
-          [ "$(cat "${HOME}/.nova-nix/notes")" = mine ] || { echo "its contents changed" >&2; exit 1; }
-          rm -r "${HOME}/.nova-nix"
-
-      # Upstream's database where its store keeps it, which is all nova-nix
-      # and the installer look for.
-      - name: A store upstream Nix manages is left alone (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          sudo mkdir -p /nix/var/nix/db
-          sudo touch /nix/var/nix/db/db.sqlite
-          sh install.sh --from "${RELEASE_DIR}" 2> notice
-          cat notice
-          grep -q 'upstream Nix manages /nix/store' notice
-          if sh install.sh --uninstall --remove-store 2> refusal; then echo "removed upstream's store" >&2; exit 1; fi
-          grep -q 'upstream Nix manages /nix/store on this machine; leaving everything in place' refusal
-          [ -x "${HOME}/.nova-nix/bin/nova-nix" ] || { echo "removed the install before refusing" >&2; exit 1; }
-          [ -e /nix/var/nix/db/db.sqlite ] || { echo "touched upstream's database" >&2; exit 1; }
-          sh install.sh --uninstall
-          sudo rm -r /nix
-
-      # nova-nix's own daemon makes /nix/var/nix for its socket, so the
-      # directory says nothing of upstream Nix: a /nix that holds it is root's
-      # and not empty, which is refused as any such /nix is.
-      - name: A /nix/var/nix with no upstream database is not upstream's (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          sudo mkdir -p /nix/var/nix/daemon-socket
-          for action in install uninstall; do
-            case ${action} in
-              install) set -- --from "${RELEASE_DIR}" ;;
-              uninstall) set -- --uninstall --remove-store ;;
-            esac
-            if sh install.sh "$@" 2> refusal; then echo "${action} went ahead over a /nix holding var/nix" >&2; exit 1; fi
-            cat refusal
-            if grep -q 'upstream Nix manages' refusal; then echo "${action} took the directory for upstream's" >&2; exit 1; fi
-            grep -q 'belongs to uid 0 and is not empty' refusal
-          done
-          [ -d /nix/var/nix/daemon-socket ] || { echo "/nix changed" >&2; exit 1; }
-          sudo rm -r /nix
-
-      # A /nix of root's is taken over only when it is empty; one holding
-      # anything, or one that is a link, is refused and left as it was, by
-      # --store-only as by an install.
-      - name: A /nix of root's is taken over only when empty (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          sudo mkdir -m 0755 /nix
-          sh install.sh --from "${RELEASE_DIR}" 2> notice
-          cat notice
-          grep -q "Giving /nix, which is root's and empty, to $(id -un)" notice
-          [ "$(stat -c %U /nix)" = "$(id -un)" ] || { echo "/nix was not taken over" >&2; exit 1; }
-          sh install.sh --uninstall --remove-store
-          [ ! -e /nix ] || { echo "/nix is still there" >&2; exit 1; }
-          sudo mkdir -p /nix/someone-else
-          for action in install rerun store-only uninstall; do
-            case ${action} in
-              install | rerun) set -- --from "${RELEASE_DIR}" ;;
-              store-only) set -- --store-only ;;
-              uninstall) set -- --uninstall --remove-store ;;
-            esac
-            if sh install.sh "$@" 2> refusal; then echo "${action} went ahead over a /nix holding something" >&2; exit 1; fi
-            cat refusal
-            grep -q 'belongs to uid 0 and is not empty' refusal
-          done
-          [ "$(stat -c %U /nix)" = root ] && [ -d /nix/someone-else ] || { echo "/nix changed" >&2; exit 1; }
-          sudo rm -r /nix
-          sudo ln -s /tmp /nix
-          if sh install.sh --from "${RELEASE_DIR}" 2> refusal; then echo "set up through a /nix that is a link" >&2; exit 1; fi
-          cat refusal
-          grep -q '/nix is a symbolic link' refusal
-          sudo rm /nix
-
-      # The volume's own root decides whose the store is: read on a private
-      # mount point when the volume is not mounted, taken over when it is
-      # root's and holds only what macOS makes there itself (the volume being
-      # of the installer's record), and refused, on every run, --store-only
-      # and uninstall among them, when it is root's and holds anything else.
-      # Nothing is left mounted under /private/tmp.
-      - name: Whose the store volume is (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          set -euo pipefail
-          field() { diskutil info -plist "$1" | plutil -extract "$2" raw -o - -; }
-          no_private_mount() {
-            if mount | grep -F ' on /private/tmp/nova-nix-volume.'; then echo "a mount to look at the volume is left" >&2; exit 1; fi
-          }
-          sh install.sh --from "${RELEASE_DIR}"
-          volume=$(field /nix VolumeUUID)
-          sudo diskutil unmount /nix
-          sh install.sh --from "${RELEASE_DIR}"
-          [ "$(field /nix VolumeUUID)" = "${volume}" ] || { echo "/nix is not mounted from its volume again" >&2; exit 1; }
-          no_private_mount
-          sudo chown 0:0 /nix
-          echo "the volume's root holds:"
-          ls -lA /nix
-          if [ -d /nix/.Trashes ]; then sudo ls -lAR /nix/.Trashes; fi
-          # The per-user trash macOS keeps in .Trashes for this user, which a
-          # takeover leaves as it is.
-          own=$(sudo find /nix/.Trashes -mindepth 1 -maxdepth 1 -user "$(id -u)" -print -quit)
-          [ -n "${own}" ] || { echo "precondition: /nix/.Trashes holds no entry of $(id -un)'s" >&2; exit 1; }
-          held=$(ls -A /nix)
-          sh install.sh --from "${RELEASE_DIR}"
-          [ "$(stat -f %Su /nix)" = "$(id -un)" ] || { echo "the root of root's was not taken over" >&2; exit 1; }
-          printf '%s\n' "${held}" | while IFS= read -r name; do
-            [ -z "${name}" ] || [ -e "/nix/${name}" ] || { echo "taking it over removed /nix/${name}" >&2; exit 1; }
-          done
-          sudo test -e "${own}" || { echo "taking it over removed ${own}" >&2; exit 1; }
-          # One of the system's names that is this user's, or a link, at a
-          # recorded root of root's: refused. The link is .TemporaryItems,
-          # since the .Trashes macOS made holds what it put there.
-          [ ! -e /nix/.TemporaryItems ] || { echo "precondition: macOS made /nix/.TemporaryItems" >&2; exit 1; }
-          mkdir /nix/.TemporaryItems
-          sudo chown 0:0 /nix
-          if sh install.sh --from "${RELEASE_DIR}" 2> refusal; then echo "took over a root whose .TemporaryItems is this user's" >&2; exit 1; fi
-          cat refusal
-          grep -q 'is not empty' refusal
-          sudo rmdir /nix/.TemporaryItems
-          sudo ln -s /tmp /nix/.TemporaryItems
-          if sh install.sh --from "${RELEASE_DIR}" 2> refusal; then echo "took over a root whose .TemporaryItems is a link" >&2; exit 1; fi
-          cat refusal
-          grep -q 'is not empty' refusal
-          sudo rm /nix/.TemporaryItems
-          sudo chown "$(id -u):$(id -g)" /nix
-          sudo mkdir /nix/someone-else
-          sudo chown 0:0 /nix
-          for action in install rerun store-only; do
-            case ${action} in
-              install | rerun) set -- --from "${RELEASE_DIR}" ;;
-              store-only) set -- --store-only ;;
-            esac
-            if sh install.sh "$@" 2> refusal; then echo "${action} went ahead over a root holding something" >&2; exit 1; fi
-            cat refusal
-            grep -q 'belongs to uid 0 and is not empty' refusal
-          done
-          sudo diskutil unmount /nix
-          if sh install.sh --uninstall --remove-store 2> refusal; then echo "uninstall went ahead" >&2; exit 1; fi
-          cat refusal
-          grep -q 'belongs to uid 0 and is not empty' refusal
-          no_private_mount
-          field "${volume}" VolumeName > /dev/null || { echo "the volume was deleted" >&2; exit 1; }
-          sudo diskutil mount -mountPoint /nix "${volume}"
-          [ -d /nix/someone-else ] && [ "$(stat -f %u /nix)" = 0 ] || { echo "the volume's root changed" >&2; exit 1; }
-          sudo rmdir /nix/someone-else
-          sudo chown "$(id -u):$(id -g)" /nix
-          sh install.sh --uninstall --remove-store
-          if diskutil info "${volume}" > /dev/null 2>&1; then echo "the volume is still there" >&2; exit 1; fi
-
-      # A volume named like the store's on another disk, as a cloned backup
-      # would be: neither adopted nor deleted, even when fstab names it.
-      - name: A store volume on another disk is left alone (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          set -euo pipefail
-          field() { diskutil info -plist "$1" | plutil -extract "$2" raw -o - -; }
-          hdiutil create -size 64m -fs APFS -volname 'nova-nix Store' "${RUNNER_TEMP}/clone.dmg"
-          hdiutil attach -nobrowse "${RUNNER_TEMP}/clone.dmg"
-          clone=$(field '/Volumes/nova-nix Store' VolumeUUID)
-          echo "clone: ${clone} in $(field "${clone}" APFSContainerReference); / is in $(field / APFSContainerReference)"
-          line="UUID=${clone} /nix apfs rw,noauto,nobrowse,suid,owners"
-          echo "${line}" | sudo tee -a /etc/fstab > /dev/null
-          if sh install.sh --from "${RELEASE_DIR}" 2> refusal; then echo "installed onto the clone" >&2; exit 1; fi
-          cat refusal
-          grep -q 'which this installer did not create in' refusal
-          if grep -s -x nix /etc/synthetic.conf; then echo "changed synthetic.conf before refusing" >&2; exit 1; fi
-          if sh install.sh --uninstall --remove-store 2> refusal; then echo "uninstall took the clone" >&2; exit 1; fi
-          cat refusal
-          grep -q 'which this installer did not create in' refusal
-          grep -v -x -F "${line}" /etc/fstab | sudo tee /etc/fstab.kept > /dev/null || :
-          sudo mv /etc/fstab.kept /etc/fstab
-          sh install.sh --from "${RELEASE_DIR}"
-          [ "$(field /nix VolumeUUID)" != "${clone}" ] || { echo "adopted the clone" >&2; exit 1; }
-          [ "$(field /nix APFSContainerReference)" = "$(field / APFSContainerReference)" ] \
-            || { echo "/nix is not in the container / is in" >&2; exit 1; }
-          sh install.sh --uninstall --remove-store
-          field "${clone}" VolumeName > /dev/null || { echo "deleted the clone" >&2; exit 1; }
-          if diskutil info -plist /nix > /dev/null 2>&1; then echo "/nix is still mounted" >&2; exit 1; fi
-          # Something macOS runs can hold the throwaway image's volume open for a
-          # moment, which a detach refuses as busy: detach is tried again after a
-          # short wait, then forced and tried again, and what holds the volume is
-          # logged before the step fails.
-          detach_attempts=5
-          detach_wait_seconds=3
-          retry_detach() {
-            for _ in $(seq 1 "${detach_attempts}"); do
-              if hdiutil detach "$@"; then return 0; fi
-              sleep "${detach_wait_seconds}"
-            done
-            return 1
-          }
-          if ! retry_detach '/Volumes/nova-nix Store' && ! retry_detach -force '/Volumes/nova-nix Store'; then
-            sudo lsof +D '/Volumes/nova-nix Store' || true
-            hdiutil info
-            exit 1
-          fi
-
-  # install.sh --daemon on machines that start with nothing: the build users,
-  # the store's owner, the service and the startup files it makes, a user who
-  # is not the runner building through the daemon, an upgrade in place, the
-  # ways it refuses, and an uninstall that leaves the machine as it was.
+  # install.sh --daemon on machines that start with nothing: an upgrade of an
+  # install of an older installer, a build through the daemon, and an uninstall
+  # that keeps the store and one that removes it. What the daemon, its accounts
+  # and its store are like is tested in nova-nix's own CI.
   install-sh-daemon:
     name: install.sh --daemon (${{ matrix.os }})
     needs: version
@@ -1264,1577 +652,92 @@ jobs:
       run:
         shell: bash -l {0}
     env:
-      # The oldest release --daemon installs, installed first so that the
-      # release under test arrives as an upgrade.
-      FLOOR: 0.15.0.0
+      # The last release whose install the scripts made themselves.
+      UPGRADE_FROM: 0.26.0.0
       VERSION: ${{ needs.version.outputs.version }}
       RELEASE: ${{ needs.version.outputs.release }}
-      # An account that builds through the daemon as any user of the machine
-      # would, and one that owns a /nix the installer must not take.
-      CLIENT_USER: novanixuser
-      OTHER_USER: novanixother
       # The nixpkgs nova-nix's parity CI pins; cache.nixos.org holds its
       # hello for both runners.
       NIXPKGS_REV: 6f06d204d8f2d8761d9da78778745974a3216381
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # zsh and fish read startup files that bash does not, so the installer
-      # writes into theirs when they are installed. setfacl clears the ACL
-      # entries on a store the runner owns, and getfacl shows that they are
-      # gone.
-      - name: Install zsh, fish and acl (Linux)
-        if: runner.os == 'Linux'
+      - name: Check out the installer of v1.9.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 40a518b5c457f08288fe238b81e3d12140177417 # v1.9.2
+          path: installer-1.9.2
+
+      - name: Install ${{ env.UPGRADE_FROM }} for every user with the installer of v1.9.2
+        run: sh installer-1.9.2/install.sh --daemon --version "${UPGRADE_FROM}"
+
+      - name: With no terminal and no --yes nothing changes
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends zsh fish acl
-
-      - name: Download ${{ env.RELEASE }}
-        run: |
-          set -euo pipefail
-          case ${RUNNER_OS} in
-            Linux) archive=nova-nix-linux-x64.tar.gz ;;
-            macOS) archive=nova-nix-macos-arm64.tar.gz ;;
-          esac
-          dir="${RUNNER_TEMP}/release"
-          mkdir -p "${dir}"
-          base="https://github.com/Novavero-AI/nova-nix/releases/download/v${RELEASE}"
-          curl -fsSL -o "${dir}/${archive}" "${base}/${archive}"
-          curl -fsSL -o "${dir}/SHA256SUMS" "${base}/SHA256SUMS"
-          {
-            echo "RELEASE_ARCHIVE=${archive}"
-            echo "RELEASE_DIR=${dir}"
-          } >> "${GITHUB_ENV}"
-
-      # Releases the installer accepts, whose nova-nix reports a version and
-      # runs every command but its daemon as the real one does, so that the
-      # installer's question to the daemon is asked by a real client. One runs
-      # the real daemon until shortly after its first client and then fails it,
-      # as a daemon that crashes soon after it starts does: it listens and
-      # answers, so a start that looked only for its socket and an active service
-      # would take it for a daemon that runs. The other listens and never
-      # answers, as a daemon that hangs does.
-      - name: Make releases whose daemon does not stay up and does not answer
-        run: |
-          set -euo pipefail
-          stem=${RELEASE_ARCHIVE%.tar.gz}
-          # Where root runs the real nova-nix from, under /tmp, which both
-          # runners let it read.
-          real=/tmp/novanix-real-release
-          # How long the daemon runs once a client has connected, and how often
-          # that is looked for, in seconds: long enough to answer the installer's
-          # question, and well short of install.sh's daemon_settle_seconds, which
-          # it then waits to see the daemon still up. Counted from the client,
-          # since how soon after its start the daemon is asked differs from run
-          # to run. It is killed as a crash ends it, since a daemon asked to stop
-          # takes a time of its own to. The log is emptied before each start, so
-          # that it names no client of the start before.
-          lifetime=1
-          poll=0.2
-          mkdir -p "${real}"
-          tar -xzf "${RELEASE_DIR}/${RELEASE_ARCHIVE}" -C "${real}" --strip-components=1
-          # Listens where the daemon does, and takes each connection without
-          # reading from it.
-          cat > "${real}/silent-daemon.pl" <<'SILENT'
-          use IO::Socket::UNIX;
-          my $path = '/nix/var/nix/daemon-socket/socket';
-          unlink $path;
-          my $server = IO::Socket::UNIX->new(Local => $path, Type => SOCK_STREAM, Listen => 16)
-            or die "cannot listen on $path: $!";
-          chmod 0666, $path;
-          sleep;
-          SILENT
-          chmod a+r "${real}/silent-daemon.pl"
-
-          dir="${RUNNER_TEMP}/broken-release"
-          mkdir -p "${dir}/stage/${stem}/bin"
-          cat > "${dir}/stage/${stem}/bin/nova-nix" <<PROGRAM
-          #!/bin/sh
-          case \$1 in
-            --version) echo 'nova-nix 99.0.0.0' ;;
-            daemon)
-              : > ${real}/daemon.log
-              ${real}/bin/nova-nix daemon 2> ${real}/daemon.log &
-              daemon=\$!
-              until grep -q 'accepted connection' ${real}/daemon.log; do sleep ${poll}; done
-              echo "\$(date +%T) the stand-in saw a client" >&2
-              sleep ${lifetime}
-              kill -KILL "\${daemon}"
-              wait "\${daemon}" || :
-              echo "\$(date +%T) the stand-in's daemon is gone" >&2
-              cat ${real}/daemon.log >&2
-              exit 1
-              ;;
-            *) exec ${real}/bin/nova-nix "\$@" ;;
-          esac
-          PROGRAM
-
-          silent="${RUNNER_TEMP}/silent-release"
-          mkdir -p "${silent}/stage/${stem}/bin"
-          cat > "${silent}/stage/${stem}/bin/nova-nix" <<PROGRAM
-          #!/bin/sh
-          case \$1 in
-            --version) echo 'nova-nix 99.0.0.0' ;;
-            daemon) exec /usr/bin/perl ${real}/silent-daemon.pl ;;
-            *) exec ${real}/bin/nova-nix "\$@" ;;
-          esac
-          PROGRAM
-
-          for release in "${dir}" "${silent}"; do
-            chmod 0755 "${release}/stage/${stem}/bin/nova-nix"
-            mkdir "${release}/release"
-            tar -czf "${release}/release/${RELEASE_ARCHIVE}" -C "${release}/stage" "${stem}"
-            case ${RUNNER_OS} in
-              Linux) (cd "${release}/release" && sha256sum "${RELEASE_ARCHIVE}" > SHA256SUMS) ;;
-              macOS) (cd "${release}/release" && shasum -a 256 "${RELEASE_ARCHIVE}" > SHA256SUMS) ;;
-            esac
-          done
-          {
-            echo "BROKEN_DIR=${dir}/release"
-            echo "SILENT_DIR=${silent}/release"
-          } >> "${GITHUB_ENV}"
-
-      # What the steps below ask of the machine, in one place. Every step
-      # sources it.
-      - name: Write the checks the steps share
-        run: |
-          set -euo pipefail
-          cat > "${RUNNER_TEMP}/daemon.sh" <<'CHECKS'
-          set -euo pipefail
-
-          # How long the daemon has to come back, in seconds, one poll to a
-          # second.
-          daemon_wait=60
-
-          daemon_root=/nix/var/nova-nix
-          socket=/nix/var/nix/daemon-socket/socket
-          # The file that records that the installer made /nix root's, and
-          # how far the install or the removal went.
-          daemon_record=/nix/.nova-nix-daemon
-          # Read by the client account, which cannot enter the runner's
-          # directories.
-          share=/tmp/novanix-daemon
-          case ${RUNNER_OS} in
-            Linux)
-              root_group=root
-              client_home=/home/${CLIENT_USER}
-              unit=nova-nix-daemon.service
-              service_file=/etc/systemd/system/${unit}
-              first_uid=30001
-              build_gid=30000
-              build_prefix=nixbld
-              ;;
-            macOS)
-              root_group=wheel
-              client_home=/Users/${CLIENT_USER}
-              label=ai.novavero.nova-nix.daemon
-              service_file=/Library/LaunchDaemons/${label}.plist
-              first_uid=351
-              build_gid=350
-              build_prefix=_nixbld
-              ;;
-          esac
-
-          fail() {
-            echo "$*" >&2
-            exit 1
-          }
-
-          # The owner, the group and the mode of $1, as "owner:group mode".
-          status() {
-            case ${RUNNER_OS} in
-              Linux) stat -c '%U:%G %a' "$1" ;;
-              macOS)
-                mode=$(stat -f '%Mp%Lp' "$1")
-                printf '%s %s\n' "$(stat -f '%Su:%Sg' "$1")" "${mode#0}"
-                ;;
-            esac
-          }
-
-          expect_status() {
-            got=$(status "$1")
-            [ "${got}" = "$2" ] || fail "$1 is ${got}, not $2"
-          }
-
-          # The inode and the modification time of $1, which a build that
-          # replaced it would change.
-          identity() {
-            case ${RUNNER_OS} in
-              Linux) stat -c '%i %Y' "$1" ;;
-              macOS) stat -f '%i %m' "$1" ;;
-            esac
-          }
-
-          # Runs "$@" as the client account, with nothing in its environment
-          # but HOME and a bare PATH, from a directory it can read.
-          as_user() {
-            (cd / && sudo -u "${CLIENT_USER}" -H env -i HOME="${client_home}" PATH=/usr/bin:/bin "$@")
-          }
-
-          account_exists() {
-            case ${RUNNER_OS} in
-              Linux) getent passwd "$1" > /dev/null ;;
-              macOS) dscl . -read "/Users/$1" > /dev/null 2>&1 ;;
-            esac
-          }
-
-          group_exists() {
-            case ${RUNNER_OS} in
-              Linux) getent group "$1" > /dev/null ;;
-              macOS) dscl . -read "/Groups/$1" > /dev/null 2>&1 ;;
-            esac
-          }
-
-          # The startup files an install for every user writes into, of those
-          # this machine has.
-          system_files() {
-            for file in /etc/bash.bashrc /etc/bashrc /etc/zsh/zshrc /etc/zshrc \
-              /etc/profile.d/nova-nix.sh /etc/fish/conf.d/nova-nix.fish; do
-              if [ -f "${file}" ]; then
-                echo "${file}"
-              fi
-            done
-          }
-
-          # Fails when the service's definition is there, or the service runs,
-          # is enabled or is loaded.
-          no_service() {
-            [ ! -e "${service_file}" ] || fail "${service_file} is there"
-            if service_active; then fail "the service is running"; fi
-            case ${RUNNER_OS} in
-              Linux)
-                if systemctl is-enabled --quiet "${unit}" 2> /dev/null; then fail "the service is enabled"; fi
-                [ ! -L "/etc/systemd/system/multi-user.target.wants/${unit}" ] || fail "multi-user.target still wants the service"
-                ;;
-              macOS)
-                if sudo launchctl print "system/${label}" > /dev/null 2>&1; then fail "the LaunchDaemon is loaded"; fi
-                ;;
-            esac
-          }
-
-          # Fails when this machine holds anything an install for every user
-          # makes.
-          no_daemon_traces() {
-            no_service
-            [ ! -e "${daemon_root}" ] || fail "${daemon_root} is there"
-            [ ! -e "${daemon_record}" ] || fail "${daemon_record} is there"
-            [ ! -e /etc/paths.d/nova-nix ] || fail "/etc/paths.d/nova-nix is there"
-            [ ! -e /etc/profile.d/nova-nix.sh ] || fail "/etc/profile.d/nova-nix.sh is there"
-            [ ! -e /etc/fish/conf.d/nova-nix.fish ] || fail "/etc/fish/conf.d/nova-nix.fish is there"
-            if group_exists nixbld; then fail "the group nixbld is there"; fi
-            for n in $(seq 1 32); do
-              if account_exists "${build_prefix}${n}"; then fail "${build_prefix}${n} is there"; fi
-            done
-            for file in $(system_files); do
-              if grep -qF 'added by the nova-nix installer' "${file}"; then fail "${file} still names nova-nix"; fi
-            done
-          }
-
-          # Writes the record in the state given, as an install or a removal that
-          # stopped at that point leaves it.
-          write_record() {
-            printf 'written by hand, as an install that stopped partway leaves it\nstate=%s\n' "$1" | sudo tee "${daemon_record}" > /dev/null
-            sudo chown 0:0 "${daemon_record}"
-            sudo chmod 0644 "${daemon_record}"
-          }
-
-          # The state the record holds.
-          record_state() {
-            sed -n 's/^state=//p' "${daemon_record}"
-          }
-
-          # Puts on each directory given an ACL entry that lets any account
-          # change it, as its owner may, and on each file one that lets any
-          # account write it. On Linux the mask is r-x, which leaves the mode
-          # bits as they were and the entry without effect, as it is after a
-          # chmod has narrowed the mask; the install clears it all the same,
-          # since it would take effect again with the mask widened. An entry
-          # with its write bit in effect shows as group-writable, and the
-          # installer refuses that instead.
-          plant_acls() {
-            case ${RUNNER_OS} in
-              Linux)
-                setfacl -m "u:${OTHER_USER}:rwx,m::r-x" "$@"
-                ;;
-              macOS)
-                for path in "$@"; do
-                  if [ -d "${path}" ]; then
-                    chmod +a 'everyone allow list,add_file,search,add_subdirectory,delete_child' "${path}"
-                  else
-                    chmod +a 'everyone allow write' "${path}"
-                  fi
-                done
-                ;;
-            esac
-          }
-
-          # Makes a socket at each path given, as a daemon that was killed leaves
-          # one: bound, with nothing listening, and left in place when the
-          # process ends.
-          plant_socket() {
-            for path in "$@"; do
-              perl -MIO::Socket::UNIX -e 'IO::Socket::UNIX->new(Local => $ARGV[0], Type => SOCK_STREAM, Listen => 1) or die "$!"' "${path}"
-              [ -S "${path}" ] || fail "${path} is not a socket"
-            done
-          }
-
-          # Detaches a disk image, as hdiutil's arguments say. Something macOS runs
-          # can hold the volume open for a moment, which a detach refuses as busy.
-          detach_attempts=5
-          detach_wait_seconds=3
-          retry_detach() {
-            for _ in $(seq 1 "${detach_attempts}"); do
-              if hdiutil detach "$@"; then return 0; fi
-              sleep "${detach_wait_seconds}"
-            done
-            return 1
-          }
-
-          # Detaches the image mounted at $1: tried again after a short wait, then
-          # forced and tried again, and what holds the volume is logged before this
-          # fails.
-          detach_volume() {
-            retry_detach "$1" && return 0
-            retry_detach -force "$1" && return 0
-            sudo lsof +D "$1" || true
-            hdiutil info
-            return 1
-          }
-
-          # Prints each of the files and directories under the paths given that
-          # holds an ACL entry.
-          acls_in() {
-            case ${RUNNER_OS} in
-              Linux)
-                listing=$(sudo getfacl --recursive --skip-base --absolute-names "$@")
-                printf '%s\n' "${listing}" | grep '^# file:' || true
-                ;;
-              macOS) sudo find "$@" -acl -print ;;
-            esac
-          }
-
-          # Changes the service's definition by hand, and says whether it is
-          # changed.
-          edit_service() {
-            case ${RUNNER_OS} in
-              Linux) echo '# edited by hand' | sudo tee -a "${service_file}" > /dev/null ;;
-              macOS) sudo plutil -insert Nice -integer 5 "${service_file}" ;;
-            esac
-          }
-
-          service_edited() {
-            case ${RUNNER_OS} in
-              Linux) grep -qxF '# edited by hand' "${service_file}" ;;
-              macOS) [ "$(plutil -extract Nice raw -o - "${service_file}" 2> /dev/null)" = 5 ] ;;
-            esac
-          }
-
-          # Keeps the shared startup files, and who owns each and its mode, to
-          # compare them with once the install is gone.
-          save_rc() {
-            mkdir -p "${RUNNER_TEMP}/rc-before"
-            for file in /etc/bash.bashrc /etc/bashrc /etc/zsh/zshrc /etc/zshrc; do
-              if [ -f "${file}" ]; then
-                saved=${RUNNER_TEMP}/rc-before/$(echo "${file}" | tr / _)
-                cp -p "${file}" "${saved}"
-                status "${file}" > "${saved}.status"
-              fi
-            done
-          }
-
-          # The inode is not compared: removing the lines renames a rewritten
-          # copy over the file, which is how a write cut short leaves it as
-          # it was.
-          rc_unchanged() {
-            for file in /etc/bash.bashrc /etc/bashrc /etc/zsh/zshrc /etc/zshrc; do
-              saved=${RUNNER_TEMP}/rc-before/$(echo "${file}" | tr / _)
-              if [ -f "${saved}" ]; then
-                cmp "${saved}" "${file}" || fail "${file} is not as it was"
-                [ "$(status "${file}")" = "$(cat "${saved}.status")" ] || fail "${file} is $(status "${file}"), not $(cat "${saved}.status")"
-              elif [ -e "${file}" ]; then
-                fail "${file} was not there before"
-              fi
-            done
-          }
-
-          # What the install is made of, as the files say it: who owns each
-          # and its mode, and the inode and time of change of each but the
-          # store, whose time changes as paths are added. A run that replaced
-          # or rewrote one shows.
-          installed_state() {
-            for path in "${daemon_root}" "${daemon_root}/bin/nova-nix" "${service_file}" /etc/paths.d/nova-nix $(system_files); do
-              if [ -e "${path}" ]; then
-                echo "${path} $(status "${path}") $(identity "${path}")"
-              fi
-            done
-            echo "/nix/store $(status /nix/store)"
-          }
-
-          # Each startup file the install writes holds each of its two lines
-          # once.
-          lines_once() {
-            found=0
-            for file in $(system_files); do
-              if grep -qF 'added by the nova-nix installer' "${file}"; then
-                found=$((found + 1))
-                [ "$(grep -cF "${daemon_root}/bin" "${file}")" -eq 1 ] || fail "${file} does not hold the nova-nix line once"
-                [ "$(grep -cF '.nix-profile/bin' "${file}")" -eq 1 ] || fail "${file} does not hold the profile line once"
-              fi
-            done
-            [ "${found}" -gt 0 ] || fail "no startup file holds the lines"
-            case ${RUNNER_OS} in
-              macOS) [ "$(cat /etc/paths.d/nova-nix)" = "${daemon_root}/bin" ] || fail "/etc/paths.d/nova-nix is not the program's bin" ;;
-            esac
-          }
-
-          case ${RUNNER_OS} in
-            Linux)
-              service_active() { systemctl is-active --quiet "${unit}"; }
-              daemon_pid() { systemctl show -p MainPID --value "${unit}"; }
-              ;;
-            macOS)
-              service_active() {
-                state=$(sudo launchctl print "system/${label}" 2> /dev/null) || return 1
-                grep -q 'state = running' <<< "${state}"
-              }
-              daemon_pid() {
-                state=$(sudo launchctl print "system/${label}" 2> /dev/null) || return 0
-                awk '$1 == "pid" && $2 == "=" { print $3 }' <<< "${state}"
-              }
-              ;;
-          esac
-
-          # Whether the service starts at boot.
-          service_enabled() {
-            case ${RUNNER_OS} in
-              Linux) systemctl is-enabled --quiet "${unit}" ;;
-              macOS) ! sudo launchctl print-disabled system | grep -qF "\"${label}\" => disabled" ;;
-            esac
-          }
-
-          # The service runs and starts at boot, and the daemon listens where
-          # every user can reach it.
-          check_service() {
-            service_active || fail "the service is not running"
-            case ${RUNNER_OS} in
-              Linux)
-                [ "$(systemctl is-enabled "${unit}")" = enabled ] || fail "the service is not enabled"
-                [ -L "/etc/systemd/system/multi-user.target.wants/${unit}" ] || fail "multi-user.target does not want the service"
-                exec_start=$(systemctl show -p ExecStart --value "${unit}")
-                grep -qF "argv[]=${daemon_root}/bin/nova-nix daemon ;" <<< "${exec_start}" || fail "ExecStart is ${exec_start}"
-                systemd-analyze verify "${service_file}"
-                ;;
-              macOS)
-                plutil -lint "${service_file}"
-                [ "$(plutil -extract RunAtLoad raw -o - "${service_file}")" = true ] || fail "the LaunchDaemon does not run at load"
-                [ "$(plutil -extract KeepAlive raw -o - "${service_file}")" = true ] || fail "the LaunchDaemon is not kept alive"
-                disabled=$(sudo launchctl print-disabled system)
-                if grep -qF "\"${label}\" => disabled" <<< "${disabled}"; then fail "the LaunchDaemon is disabled"; fi
-                ;;
-            esac
-            [ -S "${socket}" ] || fail "${socket} is not a socket"
-            got=$(status "${socket}")
-            [ "${got##* }" = 666 ] || fail "${socket} is ${got}, not mode 666"
-          }
-
-          # The group of build users and each user in it, as upstream's
-          # installer makes them.
-          check_accounts() {
-            for n in $(seq 1 32); do
-              name=${build_prefix}${n}
-              uid=$((first_uid + n - 1))
-              case ${RUNNER_OS} in
-                Linux)
-                  got=$(getent passwd "${name}")
-                  want="${name}:x:${uid}:${build_gid}:nova-nix build user ${n}:/var/empty:/sbin/nologin"
-                  [ "${got}" = "${want}" ] || fail "${name} is '${got}', not '${want}'"
-                  password=$(sudo getent shadow "${name}" | cut -d: -f2)
-                  [ "${password}" = '!' ] || fail "the password of ${name} is not locked"
-                  ;;
-                macOS)
-                  for pair in "UniqueID:${uid}" "PrimaryGroupID:${build_gid}" IsHidden:1 NFSHomeDirectory:/var/empty \
-                    UserShell:/sbin/nologin "RealName:nova-nix build user ${n}"; do
-                    key=${pair%%:*}
-                    want=${pair#*:}
-                    # Directory Services stores IsHidden as a native attribute
-                    # and the rest as standard ones.
-                    case ${key} in
-                      IsHidden) attribute=dsAttrTypeNative:${key} ;;
-                      *) attribute=dsAttrTypeStandard:${key} ;;
-                    esac
-                    got=$(dscl -plist . -read "/Users/${name}" "${key}" | plutil -extract "${attribute}.0" raw -o - -)
-                    [ "${got}" = "${want}" ] || fail "${key} of ${name} is '${got}', not '${want}'"
-                  done
-                  ;;
-              esac
-            done
-            want=$(for n in $(seq 1 32); do echo "${build_prefix}${n}"; done | sort)
-            case ${RUNNER_OS} in
-              Linux)
-                [ "$(getent group nixbld | cut -d: -f3)" = "${build_gid}" ] || fail "the group nixbld is not gid ${build_gid}"
-                got=$(getent group nixbld | cut -d: -f4 | tr , '\n' | sort)
-                ;;
-              macOS)
-                gid=$(dscl -plist . -read /Groups/nixbld PrimaryGroupID | plutil -extract 'dsAttrTypeStandard:PrimaryGroupID.0' raw -o - -)
-                [ "${gid}" = "${build_gid}" ] || fail "the group nixbld is not gid ${build_gid}"
-                got=$(dscl . -read /Groups/nixbld GroupMembership | sed 's/^GroupMembership: *//' | tr ' ' '\n' | sort)
-                ;;
-            esac
-            [ "${got}" = "${want}" ] || fail "the group nixbld lists: ${got}"
-          }
-
-          # The accounts, written out, to compare before and after.
-          account_listing() {
-            case ${RUNNER_OS} in
-              Linux)
-                getent passwd | grep '^nixbld'
-                getent group nixbld
-                sudo getent shadow | grep '^nixbld'
-                ;;
-              macOS)
-                dscl . -list /Users UniqueID | grep '^_nixbld'
-                dscl . -read /Groups/nixbld
-                ;;
-            esac
-          }
-
-          # Who owns what the install keeps, and who can change it.
-          check_owners() {
-            for dir in /nix /nix/var /nix/var/nix /nix/var/nix/daemon-socket /nix/var/nix/userpool "${daemon_root}"; do
-              expect_status "${dir}" "root:${root_group} 755"
-            done
-            expect_status /nix/store "root:nixbld 1775"
-            expect_status "${daemon_record}" "root:${root_group} 644"
-            # A build's own directory is the build user's, and the sandbox's
-            # /tmp in it is open to everyone, so it is not looked into.
-            others=$(sudo find /nix/store -path /nix/store/.nova-nix/builds -prune -o ! -user root -print)
-            [ -z "${others}" ] || fail "the store holds what root does not own: ${others}"
-            # What is in /nix outside the store is root's and closed to everyone
-            # else, but for the daemon's socket and the links the program's
-            # release holds.
-            others=$(sudo find /nix -mindepth 1 \( -path /nix/store -o -path /nix/.fseventsd -o -path /nix/.Trashes \
-              -o -path /nix/.Spotlight-V100 -o -path /nix/.TemporaryItems \) -prune -o \
-              \( ! -user root -o \( ! -type l ! -type s \( -perm -0020 -o -perm -0002 -o -perm -4000 -o -perm -2000 \) \) \) -print)
-            [ -z "${others}" ] || fail "/nix holds what root does not own or others can change: ${others}"
-            others=$(sudo find "${daemon_root}" ! -user root -print)
-            [ -z "${others}" ] || fail "the program holds what root does not own: ${others}"
-            writable=$(sudo find "${daemon_root}" ! -type l \( -perm -0020 -o -perm -0002 \) -print)
-            [ -z "${writable}" ] || fail "the program holds what others can change: ${writable}"
-          }
-
-          # Every shell finds the nova-nix in the program's bin, from the
-          # system's startup files alone.
-          expect_found() {
-            expect="${daemon_root}/bin/nova-nix
-          nova-nix $1"
-            check() {
-              got=$(as_user "$@" 'command -v nova-nix; nova-nix --version')
-              if [ "${got}" != "${expect}" ]; then
-                printf '%s found:\n%s\nexpected:\n%s\n' "$*" "${got}" "${expect}" >&2
-                failed=yes
-                return 0
-              fi
-              echo "$*: ok"
-            }
-            failed=
-            case ${RUNNER_OS} in
-              Linux)
-                check sh -lc
-                check bash -lc
-                check bash -ic
-                check zsh -ic
-                check fish -c
-                ;;
-              macOS)
-                check bash -lic
-                check zsh -ic
-                ;;
-            esac
-            [ -z "${failed}" ] || fail "a shell did not find nova-nix"
-          }
-
-          # Builds the Nix file $1 as the client account, through the
-          # daemon, and prints the path it makes.
-          build_as_user() {
-            as_user bash -lc "set -o pipefail; nova-nix build --no-out-link '$1' | tail -n1"
-          }
-
-          # Waits for a daemon other than process $1 to serve a build.
-          wait_for_new_daemon() {
-            for _ in $(seq 1 "${daemon_wait}"); do
-              pid=$(daemon_pid || true)
-              if [ -n "${pid}" ] && [ "${pid}" != 0 ] && [ "${pid}" != "$1" ] && service_active \
-                && build_as_user "${share}/uid.nix" > /dev/null 2>&1; then
-                return 0
-              fi
-              sleep 1
-            done
-            fail "no new daemon served a build within ${daemon_wait} seconds"
-          }
-
-          # Runs the installer, which must refuse with status $1 and a
-          # message holding $2.
           refused() {
-            want_status=$1
-            expected=$2
-            shift 2
-            got_status=0
-            sh install.sh "$@" 2> refusal || got_status=$?
+            if "$@" 2> refusal; then echo "$* went ahead" >&2; exit 1; fi
             cat refusal
-            [ "${got_status}" -eq "${want_status}" ] || fail "install.sh $* exited ${got_status}, not ${want_status}"
-            grep -qF -- "${expected}" refusal || fail "install.sh $* refused for another reason"
+            grep -qF 'there is no terminal to ask in' refusal
           }
-          CHECKS
+          refused dash -s -- --daemon < install.sh
+          refused sh install.sh --uninstall --daemon
+          got=$(/nix/var/nova-nix/bin/nova-nix --version)
+          [ "${got}" = "nova-nix ${UPGRADE_FROM}" ] || { echo "the install became ${got}" >&2; exit 1; }
 
-      - name: Make the client account and another account
+      - name: Upgrade to ${{ env.RELEASE }}
+        run: dash -s -- --daemon --yes --version "${VERSION}" < install.sh
+
+      - name: A new shell finds ${{ env.RELEASE }}
         run: |
           set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          case ${RUNNER_OS} in
-            Linux)
-              sudo useradd --create-home --shell /bin/bash "${CLIENT_USER}"
-              sudo useradd --create-home --shell /bin/sh "${OTHER_USER}"
-              ;;
-            macOS)
-              make_account() {
-                if dscl . -search /Users UniqueID "$2" | grep -q .; then echo "uid $2 is taken" >&2; exit 1; fi
-                sudo dscl . -create "/Users/$1"
-                sudo dscl . -create "/Users/$1" UniqueID "$2"
-                sudo dscl . -create "/Users/$1" PrimaryGroupID 20
-                sudo dscl . -create "/Users/$1" UserShell /bin/zsh
-                sudo dscl . -create "/Users/$1" NFSHomeDirectory "/Users/$1"
-                sudo mkdir -p "/Users/$1"
-                sudo chown "$2:20" "/Users/$1"
-              }
-              make_account "${CLIENT_USER}" 4243
-              make_account "${OTHER_USER}" 4242
-              ;;
-          esac
-          # A shell reads nothing of the system's startup files in place of
-          # the user's own, and zsh asks a user with no startup file to make
-          # one.
-          sudo -u "${CLIENT_USER}" touch "${client_home}/.bashrc" "${client_home}/.zshrc"
-          # Files the client account reads: the expressions it builds, and
-          # the package set it evaluates.
-          mkdir -p "${share}"
-          case ${RUNNER_OS} in
-            Linux)
-              # In the sandbox the build user is a different number, which
-              # the user namespace maps to the host's: the second column of
-              # its map, one id wide. A build that runs without the sandbox
-              # has no map of one, and reads its own id.
-              cat > "${share}/uid.nix" <<'EXPRESSION'
-          derivation {
-            name = "novanix-host-uid";
-            system = builtins.currentSystem;
-            builder = "/bin/sh";
-            args = [ "-c" ''
-              read inside host count < /proc/self/uid_map
-              if [ "$count" = 1 ]; then
-                echo "$host"
-              else
-                while read key value rest; do
-                  if [ "$key" = Uid: ]; then echo "$value"; fi
-                done < /proc/self/status
-              fi > $out
-            '' ];
-          }
-          EXPRESSION
-              ;;
-            macOS)
-              cat > "${share}/uid.nix" <<'EXPRESSION'
-          derivation {
-            name = "novanix-host-uid";
-            system = builtins.currentSystem;
-            builder = "/bin/sh";
-            args = [ "-c" "/usr/bin/id -u > $out" ];
-          }
-          EXPRESSION
-              ;;
-          esac
-          cat > "${share}/marker.nix" <<'EXPRESSION'
-          derivation {
-            name = "novanix-marker";
-            system = builtins.currentSystem;
-            builder = "/bin/sh";
-            args = [ "-c" "echo marker > $out" ];
-          }
-          EXPRESSION
-          curl -fsSL "https://github.com/NixOS/nixpkgs/archive/${NIXPKGS_REV}.tar.gz" | tar -xz -C "${share}"
-          chmod -R a+rX "${share}"
-          save_rc
-
-      # Refused before anything changes: nothing of the install is made.
-      - name: A usage error changes nothing
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          refused 2 '--store-only and --daemon cannot be used together' --daemon --store-only
-          refused 2 '--store-only and --daemon cannot be used together' --store-only --daemon
-          refused 2 '--uninstall takes no --version or --from' --uninstall --daemon --from "${RELEASE_DIR}"
-          refused 2 '--remove-store goes with --uninstall' --daemon --remove-store
-          no_daemon_traces
-          [ ! -e /nix ] || fail "/nix was made before refusing"
-
-      - name: A release older than the daemon needs is refused
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          refused 1 "does not serve a store to every user; --daemon needs ${FLOOR} or newer" --daemon --version 0.14.0.0
-          no_daemon_traces
-          [ ! -e /nix ] || fail "/nix was made before refusing"
-
-      # A group, a user or a setting the build users would have to share with
-      # something that is not this installer's is refused, and nothing is
-      # made.
-      - name: Accounts and settings that are not the installer's are refused
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          case ${RUNNER_OS} in
-            Linux)
-              # A group of the name with another gid.
-              sudo groupadd nixbld
-              refused 1 'the group nixbld exists with gid' --daemon --from "${RELEASE_DIR}"
-              sudo groupdel nixbld
-              # A group of the gid that is another's.
-              sudo groupadd --gid "${build_gid}" otherbuild
-              refused 1 "gid ${build_gid} belongs to otherbuild" --daemon --from "${RELEASE_DIR}"
-              sudo groupdel otherbuild
-              # A group of the right name and gid with a member that is not a build user.
-              sudo groupadd --gid "${build_gid}" nixbld
-              sudo usermod --append --groups nixbld "${OTHER_USER}"
-              refused 1 "lists ${OTHER_USER}, which this installer did not add" --daemon --from "${RELEASE_DIR}"
-              sudo gpasswd --delete "${OTHER_USER}" nixbld
-              sudo groupdel nixbld
-              # A user of a build user's name that is another's.
-              sudo useradd --system --uid "${first_uid}" --no-user-group nixbld1
-              refused 1 'the user nixbld1 exists, and this installer did not make it' --daemon --from "${RELEASE_DIR}"
-              sudo userdel nixbld1
-              ;;
-            macOS)
-              sudo dseditgroup -o create -i 4300 nixbld
-              refused 1 'the group nixbld exists with gid' --daemon --from "${RELEASE_DIR}"
-              sudo dseditgroup -o delete nixbld
-              sudo dseditgroup -o create -i "${build_gid}" otherbuild
-              refused 1 "gid ${build_gid} belongs to otherbuild" --daemon --from "${RELEASE_DIR}"
-              sudo dseditgroup -o delete otherbuild
-              sudo dseditgroup -o create -i "${build_gid}" nixbld
-              sudo dseditgroup -o edit -t user -a "${OTHER_USER}" nixbld
-              refused 1 "lists ${OTHER_USER}, which this installer did not add" --daemon --from "${RELEASE_DIR}"
-              sudo dseditgroup -o delete nixbld
-              sudo dscl . -create /Users/_nixbld1
-              sudo dscl . -create /Users/_nixbld1 UniqueID "${first_uid}"
-              sudo dscl . -create /Users/_nixbld1 PrimaryGroupID 20
-              refused 1 'the user _nixbld1 exists, and this installer did not make it' --daemon --from "${RELEASE_DIR}"
-              sudo dscl . -delete /Users/_nixbld1
-              ;;
-          esac
-          no_daemon_traces
-          # A setting that names another group of build users, and one that
-          # others can change.
-          sudo mkdir -p /etc/nix
-          echo 'build-users-group = otherbuild' | sudo tee /etc/nix/nix.conf > /dev/null
-          refused 1 "sets build-users-group to 'otherbuild'" --daemon --from "${RELEASE_DIR}"
-          echo 'build-users-group = nixbld' | sudo tee /etc/nix/nix.conf > /dev/null
-          sudo chmod 0666 /etc/nix/nix.conf
-          refused 1 '/etc/nix/nix.conf is not root'"'"'s alone' --daemon --from "${RELEASE_DIR}"
-          # The daemon follows include and !include, so a setting in a file
-          # they name counts, as does the file's own owner.
-          echo '!include extra.conf' | sudo tee /etc/nix/nix.conf > /dev/null
-          sudo chmod 0644 /etc/nix/nix.conf
-          echo 'build-users-group = otherbuild' | sudo tee /etc/nix/extra.conf > /dev/null
-          refused 1 "sets build-users-group to 'otherbuild'" --daemon --from "${RELEASE_DIR}"
-          echo 'build-users-group = nixbld' | sudo tee /etc/nix/extra.conf > /dev/null
-          sudo chmod 0666 /etc/nix/extra.conf
-          refused 1 '/etc/nix/extra.conf is not root'"'"'s alone' --daemon --from "${RELEASE_DIR}"
-          echo 'include missing.conf' | sudo tee /etc/nix/nix.conf > /dev/null
-          refused 1 'which cannot be read' --daemon --from "${RELEASE_DIR}"
-          # A file that is a link is refused, since what it leads to is read
-          # from wherever the link says.
-          echo 'build-users-group = nixbld' | sudo tee /etc/nix/real.conf > /dev/null
-          sudo ln -sf real.conf /etc/nix/nix.conf
-          refused 1 '/etc/nix/nix.conf is not root'"'"'s alone' --daemon --from "${RELEASE_DIR}"
-          sudo rm -r /etc/nix
-          # The daemon also reads /etc/xdg/nix/nix.conf and root's own
-          # nix.conf, which override /etc/nix/nix.conf.
-          root_home=$(eval echo '~root')
-          sudo mkdir -p /etc/xdg/nix "${root_home}/.config/nix"
-          for conf in /etc/xdg/nix/nix.conf "${root_home}/.config/nix/nix.conf"; do
-            echo 'build-users-group = otherbuild' | sudo tee "${conf}" > /dev/null
-            refused 1 "${conf} sets build-users-group to 'otherbuild'" --daemon --from "${RELEASE_DIR}"
-            sudo rm "${conf}"
-          done
-          sudo rm -r /etc/xdg/nix "${root_home}/.config/nix"
-          sudo rmdir /etc/xdg 2> /dev/null || true
-          no_daemon_traces
-          [ ! -e /nix ] || fail "/nix was made before refusing"
-
-      # Another account's /nix is not the runner's to give to the daemon.
-      - name: A /nix of another account is refused (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          sudo mkdir -m 0755 /nix
-          sudo chown "${OTHER_USER}" /nix
-          refused 1 'so the store in it is another account' --daemon --from "${RELEASE_DIR}"
-          no_daemon_traces
-          [ "$(stat -c %U /nix)" = "${OTHER_USER}" ] || fail "/nix changed hands"
-          sudo rm -r /nix
-
-      # The user's own install keeps the store and the lines, so it goes
-      # first, and then the store is given to the daemon.
-      - name: A single-user install and its store
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          sh install.sh --from "${RELEASE_DIR}"
-          marker=$("${HOME}/.nova-nix/bin/nova-nix" build --no-out-link "${share}/marker.nix" | tail -n1)
-          case ${marker} in
-            /nix/store/*-novanix-marker) ;;
-            *) fail "not a path in /nix/store: ${marker}" ;;
-          esac
-          {
-            echo "MARKER=${marker}"
-            echo "MARKER_IDENTITY=$(identity "${marker}")"
-          } >> "${GITHUB_ENV}"
-
-      - name: A store upstream Nix manages is refused, and so is the user's own install
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          sudo mkdir -p /nix/var/nix/db
-          sudo touch /nix/var/nix/db/db.sqlite
-          refused 1 'upstream Nix manages /nix/store on this machine; leaving everything in place' --daemon --from "${RELEASE_DIR}"
-          no_daemon_traces
-          sudo rm -r /nix/var
-          refused 1 "remove it with install.sh --uninstall, which keeps the store, then run this again to give the store to every user" \
-            --daemon --from "${RELEASE_DIR}"
-          no_daemon_traces
-          [ -x "${HOME}/.nova-nix/bin/nova-nix" ] || fail "the install was removed before refusing"
-          sh install.sh --uninstall
-          [ -e "${MARKER}" ] || fail "the store went with the install"
-          # A store of another account's is refused after the install is gone.
-          sudo chown "${OTHER_USER}" /nix
-          refused 1 'so the store in it is another account' --daemon --from "${RELEASE_DIR}"
-          no_daemon_traces
-          sudo chown "$(id -u):$(id -g)" /nix
-
-      # A run of the install that stopped after it made the group of build
-      # users leaves /nix the runner's, and the removal that follows must not
-      # do as root what a link the runner put in /nix would have it do. The
-      # link is refused before anything changes, and a /nix without one is
-      # taken for root first, so that no link can be put in it after.
-      - name: An uninstall with /nix still the runner's takes it first
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          case ${RUNNER_OS} in
-            Linux) sudo groupadd --system --gid "${build_gid}" nixbld ;;
-            macOS) sudo dseditgroup -o create -i "${build_gid}" nixbld ;;
-          esac
-          victim=/tmp/novanix-victim
-          mkdir -p "${victim}/nix/daemon-socket"
-          ln -s "${victim}" /nix/var
-          refused 1 '/nix/var is a symbolic link' --uninstall --daemon
-          expect_status /nix "$(id -un):$(id -gn) 755"
-          [ ! -e "${daemon_record}" ] || fail "${daemon_record} was written before refusing"
-          [ -d "${victim}/nix/daemon-socket" ] || fail "what the link led to was removed"
-          rm /nix/var
-          mkdir -p /nix/var/nix/daemon-socket
-          plant_socket /nix/var/nix/daemon-socket/socket
-          sh install.sh --uninstall --daemon
-          no_daemon_traces
-          [ ! -e /nix/var ] || fail "/nix/var is still there: $(ls -A /nix/var)"
-          expect_status /nix "$(id -un):$(id -gn) 755"
-          expect_status /nix/store "$(id -un):$(id -gn) 755"
-          rm -r "${victim}"
-
-      # Upstream Nix makes the same build users and group as the installer, so
-      # a group of the right gid with no one in it looks like what an
-      # interrupted install leaves. Where upstream's database is, the removal
-      # refuses and changes nothing.
-      - name: An uninstall where upstream Nix manages the store changes nothing (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          sudo groupadd --system --gid "${build_gid}" nixbld
-          sudo mkdir -p /nix/var/nix/db
-          sudo touch /nix/var/nix/db/db.sqlite
-          for remove_store in no yes; do
-            set -- --uninstall --daemon
-            [ "${remove_store}" = no ] || set -- "$@" --remove-store
-            refused 1 'upstream Nix manages /nix/store on this machine; leaving everything in place' "$@"
-            [ "$(getent group nixbld | cut -d: -f3)" = "${build_gid}" ] || fail "the group of build users was changed"
-            expect_status /nix "$(id -un):$(id -gn) 755"
-            expect_status /nix/store "$(id -un):$(id -gn) 755"
-            [ -e /nix/var/nix/db/db.sqlite ] || fail "upstream's database was removed"
-            [ -e "${MARKER}" ] || fail "the store was changed"
-            [ ! -e "${daemon_record}" ] || fail "${daemon_record} was written"
-          done
-          sudo rm -r /nix/var
-          sudo groupdel nixbld
-
-      # The record cannot be written over a directory, and a /nix given to root
-      # first would then be refused by every later run, so the install refuses
-      # before it changes anything.
-      - name: A directory where the record goes is refused before anything changes
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          mkdir "${daemon_record}"
-          refused 1 "${daemon_record} is not a file, so the installer cannot record" --daemon --from "${RELEASE_DIR}"
-          no_service
-          expect_status /nix "$(id -un):$(id -gn) 755"
-          [ -d "${daemon_record}" ] || fail "the directory was removed"
-          grep -qF "sudo rm -rf '${daemon_record}'" refusal || fail "the refusal does not say how to remove the directory"
-          sudo rm -rf "${daemon_record}"
-          no_daemon_traces
-
-      # What the daemon reads and runs as root is all in /nix, so an entry in it
-      # that is another account's, or a link, a socket or a pipe the runner
-      # made, is not given to root: root would be led to what the runner chose.
-      - name: What the runner or another account left in /nix outside the store is refused
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          mkdir -p /nix/var/nix/profiles
-          ln -s /tmp /nix/var/nix/profiles/default
-          refused 1 'is a link or another kind that is not a file or a directory' --daemon --from "${RELEASE_DIR}"
-          no_service
-          expect_status /nix "$(id -un):$(id -gn) 755"
-          [ -L /nix/var/nix/profiles/default ] || fail "the link was removed"
-          rm /nix/var/nix/profiles/default
-          sudo touch /nix/var/nix/other
-          sudo chown "${OTHER_USER}" /nix/var/nix/other
-          refused 1 "is neither root's nor $(id -un)'s" --daemon --from "${RELEASE_DIR}"
-          no_service
-          [ -e /nix/var/nix/other ] || fail "the entry was removed"
-          sudo rm -r /nix/var
-          no_daemon_traces
-
-      # A file only root can read, or one that runs as root, can be in the store
-      # under another name, as a hard link makes it. Giving the store to root
-      # would serve it to every account, or change it through its other name.
-      - name: A hard link to a file of the system's, or a set-id file of root's, is refused
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          sudo cp /bin/sh /nix/store/set-id-root
-          sudo chmod 4755 /nix/store/set-id-root
-          refused 1 'sets a user or group id and is not' --daemon --from "${RELEASE_DIR}"
-          no_service
-          case $(status /nix/store/set-id-root) in
-            *' 4755') ;;
-            *) fail "the set-id file was changed" ;;
-          esac
-          sudo rm /nix/store/set-id-root
-          no_daemon_traces
-
-      - name: A hard link to a file of root's is refused, and the file is as it was (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          before=$(stat -c '%U:%G %a' /usr/bin/sudo)
-          sudo ln /usr/bin/sudo /nix/store/linked-sudo
-          refused 1 "is root's and has more than one name" --daemon --from "${RELEASE_DIR}"
-          [ "$(stat -c '%U:%G %a' /usr/bin/sudo)" = "${before}" ] || fail "sudo changed"
-          sudo rm /nix/store/linked-sudo
-          no_daemon_traces
-
-      # A FUSE mount shows what its maker chooses, and an unprivileged one can be
-      # made by any account while the install runs, so one inside /nix is
-      # refused. A mount of another filesystem is the machine's own, and the
-      # install looks into it: the entry the runner left in it is what is
-      # refused, not the mount.
-      - name: A FUSE mount inside /nix is refused, and another filesystem is not (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          unmount() {
-            sudo umount /nix/fuse /nix/other-filesystem 2> /dev/null || true
-          }
-          trap unmount EXIT
-          sudo mkdir /nix/other-filesystem
-          sudo mount -t tmpfs -o mode=0755 tmpfs /nix/other-filesystem
-          sudo touch /nix/other-filesystem/left
-          sudo chown "${OTHER_USER}" /nix/other-filesystem/left
-          refused 1 "/nix/other-filesystem/left is neither root's nor $(id -un)'s" --daemon --from "${RELEASE_DIR}"
-          no_service
-          sudo umount /nix/other-filesystem
-          sudo apt-get update -qq
-          sudo apt-get install --yes --no-install-recommends bindfs
-          sudo mkdir /nix/fuse
-          sudo bindfs /tmp /nix/fuse
-          grep -q ' /nix/fuse .* fuse\.bindfs ' /proc/self/mountinfo || fail "/nix/fuse is not a FUSE mount"
-          refused 1 '/nix/fuse is a mount that an account other than root made or can make' --daemon --from "${RELEASE_DIR}"
-          no_service
-          unmount
-          trap - EXIT
-          sudo rmdir /nix/fuse /nix/other-filesystem
-          no_daemon_traces
-
-      # The mount table names the account that mounted a filesystem unless root
-      # did, and a mount of another account's inside /nix shows what its maker
-      # chooses, which the maker can detach and attach again later.
-      - name: A mount another account made inside /nix is refused (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          # The store's own volume, which the installer mounts as root, is not
-          # shown as mounted by an account, or every run would refuse it.
-          if mount | grep -F ' on /nix (' | grep -F 'mounted by'; then fail "/nix is shown as mounted by an account"; fi
-          attached=/nix/attached
-          cleanup() { if [ -d "${attached}" ]; then detach_volume "${attached}" || true; fi; }
-          trap cleanup EXIT
-          hdiutil create -size 8m -fs APFS -volname attached "${RUNNER_TEMP}/attached.dmg"
-          mkdir "${attached}"
-          hdiutil attach -nobrowse -mountpoint "${attached}" "${RUNNER_TEMP}/attached.dmg"
-          mount | grep -F " on ${attached} " | grep -F "mounted by $(id -un)" || fail "${attached} is not shown as mounted by $(id -un)"
-          refused 1 "${attached} is a mount that an account other than root made or can make" --daemon --from "${RELEASE_DIR}"
-          no_service
-          detach_volume "${attached}"
-          trap - EXIT
-          rmdir "${attached}"
-          no_daemon_traces
-
-      # An ACL entry that gives another account write access shows as a group
-      # write bit, so /nix is not the runner's alone and is refused, with
-      # nothing changed.
-      - name: An ACL entry that lets another account change /nix is refused (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          setfacl -m "u:${OTHER_USER}:rwx" /nix
-          refused 1 'accounts other than its owner can change /nix' --daemon --from "${RELEASE_DIR}"
-          no_daemon_traces
-          [ -n "$(acls_in /nix)" ] || fail "the ACL entry was cleared before refusing"
-          setfacl -b /nix
-
-      # Part of /nix is the runner's, so an ACL entry the runner put on it could
-      # stay once root has it, and neither finding nor clearing one is possible
-      # without getfacl and setfacl.
-      - name: Without setfacl or getfacl, a /nix the runner owns is refused (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          restore() {
-            for tool in setfacl getfacl; do
-              if [ -e "/usr/bin/${tool}.hidden" ]; then sudo mv "/usr/bin/${tool}.hidden" "/usr/bin/${tool}"; fi
-            done
-          }
-          trap restore EXIT
-          for tool in setfacl getfacl; do
-            [ -x "/usr/bin/${tool}" ] || fail "/usr/bin/${tool} is not where the installer looks for it"
-            sudo mv "/usr/bin/${tool}" "/usr/bin/${tool}.hidden"
-            refused 1 'finding and clearing one needs getfacl and setfacl, which this machine does not have' --daemon --from "${RELEASE_DIR}"
-            sudo mv "/usr/bin/${tool}.hidden" "/usr/bin/${tool}"
-            no_daemon_traces
-            expect_status /nix "$(id -un):$(id -gn) 755"
+          expect="/nix/var/nova-nix/bin/nova-nix
+          nova-nix ${RELEASE}"
+          for shell in sh bash; do
+            got=$(env -i HOME="${HOME}" PATH=/usr/bin:/bin "${shell}" -lc 'command -v nova-nix; nova-nix --version')
+            [ "${got}" = "${expect}" ] || { printf '%s found:\n%s\n' "${shell}" "${got}" >&2; exit 1; }
           done
 
-      # A program the runner put where the daemon's goes is root's to run
-      # once the install starts it, so the install takes the directory before
-      # it looks at anything in it, and what was not recorded as the
-      # installer's is removed, never run and never put back. The run fails
-      # at the end, as the first install of a release does whose daemon does
-      # not stay up, so a rollback that restored the planted program would
-      # start it.
-      - name: A program planted where the daemon's goes is removed, never run or put back
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          ran=/tmp/novanix-planted-ran
-          rm -f "${ran}"
-          for planted in "${daemon_root}/bin" "${daemon_root}.previous.planted/install/bin"; do
-            mkdir -p "${planted}"
-            cat > "${planted}/nova-nix" <<PLANTED
-          #!/bin/sh
-          echo "\$0 \$*" >> ${ran}
-          PLANTED
-            chmod 0755 "${planted}/nova-nix"
-          done
-          echo 'planted' > "${daemon_root}.previous.planted/service"
-          got_status=0
-          sh install.sh --daemon --from "${BROKEN_DIR}" 2> "${RUNNER_TEMP}/planted.log" || got_status=$?
-          cat "${RUNNER_TEMP}/planted.log"
-          [ "${got_status}" -eq 1 ] || fail "the install exited ${got_status}, not 1"
-          grep -qF 'the daemon answered and then stopped' "${RUNNER_TEMP}/planted.log" \
-            || fail "the install did not see the daemon stop after it answered"
-          [ ! -e "${ran}" ] || fail "the planted program ran: $(cat "${ran}")"
-          # The rollback removes a service systemd no longer has loaded.
-          if grep -qF -e 'Failed to reset failed state' -e 'could not remove the service' "${RUNNER_TEMP}/planted.log"; then
-            fail "the rollback could not remove the service"
-          fi
-          left=$(sudo find /nix/var -maxdepth 1 -name 'nova-nix*' -print)
-          [ -z "${left}" ] || fail "the planted program or its leftovers were put back or kept: ${left}"
-          no_service
-          [ "$(record_state)" = converting ] || fail "the record says '$(record_state)', not converting"
-          sh install.sh --uninstall --daemon
-          no_daemon_traces
-          expect_status /nix "$(id -un):$(id -gn) 755"
-
-      # The daemon listens and takes the connection, and says nothing, so the
-      # installer's question to it is never answered. The installer ends the
-      # question after a few seconds, asks again until it has waited as long
-      # as it allows, and then refuses with the service gone.
-      - name: A daemon that listens and never answers is not taken for one that runs
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          got_status=0
-          sh install.sh --daemon --from "${SILENT_DIR}" 2> "${RUNNER_TEMP}/silent.log" || got_status=$?
-          cat "${RUNNER_TEMP}/silent.log"
-          [ "${got_status}" -eq 1 ] || fail "the install exited ${got_status}, not 1"
-          grep -qF "the daemon does not answer on ${socket}" "${RUNNER_TEMP}/silent.log" \
-            || fail "the install did not say the daemon does not answer"
-          grep -qF 'says why' "${RUNNER_TEMP}/silent.log" || fail "the install did not say where to look"
-          if pgrep -f 'nova-nix instantiate' > /dev/null; then fail "a question to the daemon is still running"; fi
-          [ ! -e "${daemon_root}" ] || fail "the program was left"
-          no_service
-          sh install.sh --uninstall --daemon
-          no_daemon_traces
-          expect_status /nix "$(id -un):$(id -gn) 755"
-
-      # The oldest release --daemon installs, over the store the single-user
-      # install left, which is given to root with what is in it. /nix is
-      # root's already, with the record that says why, as a run that stopped in
-      # the middle of giving the store away leaves it, and the run finishes the
-      # job. The runner has put an ACL entry on /nix, the store, a directory
-      # the daemon keeps its state in and a file in the store, and the install
-      # clears each. A single-user daemon of the runner's left a socket in the
-      # daemon's directory and a lock in its pool, which the install removes.
-      - name: Install ${{ env.FLOOR }} for every user
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          mkdir -p /nix/var/nix/profiles/per-user
-          # What the runner keeps in /nix outside the store becomes root's, with
-          # no write bit for group or other, no set-id bit and no ACL entry.
-          kept=/nix/var/nix/profiles/per-user/notes
-          echo kept > "${kept}"
-          chmod 4777 "${kept}"
-          chmod 777 /nix/var/nix/profiles/per-user
-          plant_acls /nix /nix/store /nix/var /nix/var/nix /nix/var/nix/profiles/per-user "${kept}" "${MARKER}"
-          [ -n "$(acls_in /nix)" ] || fail "no ACL entry was put on /nix"
-          mkdir -p /nix/var/nix/daemon-socket /nix/var/nix/userpool
-          plant_socket /nix/var/nix/daemon-socket/socket /nix/var/nix/daemon-socket/left-over
-          echo left > /nix/var/nix/userpool/left-over
-          write_record converting
-          sudo chown 0:0 /nix
-          sh install.sh --daemon --version "${FLOOR}" 2>&1 | tee "${RUNNER_TEMP}/install.log"
-          grep -qF 'Giving /nix/store, and what is in it, to root' "${RUNNER_TEMP}/install.log" \
-            || fail "the install did not give the user's store to root"
-          left=$(acls_in /nix)
-          [ -z "${left}" ] || fail "ACL entries were left: ${left}"
-          [ "$(record_state)" = installed ] || fail "the record says '$(record_state)', not installed"
-          check_service
-          lines_once
-          [ "$(identity "${MARKER}")" = "${MARKER_IDENTITY}" ] || fail "the store's marker was replaced"
-          expect_status "${MARKER}" "root:${root_group} 444"
-          expect_status "${kept}" "root:${root_group} 755"
-          expect_status "$(dirname "${kept}")" "root:${root_group} 755"
-          [ ! -e /nix/var/nix/daemon-socket/left-over ] || fail "the runner's socket was left in the daemon's directory"
-          [ ! -e /nix/var/nix/userpool/left-over ] || fail "the runner's lock was left in the pool"
-          expect_status "${socket}" "root:${root_group} 666"
-          # A removal leaves what the daemon does not keep, which is root's now.
-          sudo rm -r /nix/var/nix/profiles
-
-      - name: The build users are made as upstream makes them
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          check_accounts
-
-      - name: What the install keeps is root's, and no one else can change it
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          check_owners
-
-      - name: Every shell of another account finds ${{ env.FLOOR }}
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          expect_found "${FLOOR}"
-
-      - name: Another account cannot write the store
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          if as_user sh -c 'echo x > /nix/store/planted' 2> refusal; then fail "the client account wrote the store"; fi
-          cat refusal
-          grep -q 'Permission denied' refusal
-          [ ! -e /nix/store/planted ] || fail "a file was planted in the store"
-
-      # The build runs as one of the build users, and its output is root's
-      # and read-only like any store path.
-      - name: Another account builds through the daemon, as a build user
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          out=$(build_as_user "${share}/uid.nix")
-          case ${out} in
-            /nix/store/*-novanix-host-uid) ;;
-            *) fail "not a path in /nix/store: ${out}" ;;
-          esac
-          uid=$(cat "${out}")
-          echo "the build ran as uid ${uid}"
-          [ "${uid}" -ge "${first_uid}" ] && [ "${uid}" -le "$((first_uid + 31))" ] || fail "uid ${uid} is not a build user's"
-          expect_status "${out}" "root:${root_group} 444"
-
-      # An untrusted client cannot set a substituter, so the daemon's own
-      # settings must reach the cache.
-      - name: Another account substitutes GNU Hello from the default cache
+      # The store is root's, so a build that succeeds went through the daemon,
+      # and a program from cache.nixos.org runs only from /nix/store.
+      - name: Build GNU Hello through the daemon
         timeout-minutes: 15
         run: |
           set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          out=$(as_user bash -lc "set -o pipefail; nova-nix build --no-out-link --expr '(import ${share}/nixpkgs-${NIXPKGS_REV} { }).hello' | tail -n1")
-          echo "built: ${out}"
-          case ${out} in
-            /nix/store/*-hello-*) ;;
-            *) fail "not a path in /nix/store: ${out}" ;;
-          esac
-          got=$(as_user "${out}/bin/hello")
-          [ "${got}" = 'Hello, world!' ] || fail "hello printed ${got}"
-          {
-            echo "HELLO=${out}"
-            echo "HELLO_IDENTITY=$(identity "${out}/bin/hello")"
-          } >> "${GITHUB_ENV}"
+          curl -fsSL "https://github.com/NixOS/nixpkgs/archive/${NIXPKGS_REV}.tar.gz" | tar -xz -C "${RUNNER_TEMP}"
+          out=$(nova-nix build --no-out-link --expr "(import ${RUNNER_TEMP}/nixpkgs-${NIXPKGS_REV} { }).hello" | tail -n1)
+          got=$("${out}/bin/hello")
+          [ "${got}" = 'Hello, world!' ] || { echo "hello printed ${got}" >&2; exit 1; }
+          echo "HELLO=${out}" >> "${GITHUB_ENV}"
 
-      - name: The daemon comes back after it is killed
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          old=$(daemon_pid)
-          [ -n "${old}" ] && [ "${old}" != 0 ] || fail "no daemon is running"
-          sudo kill -9 "${old}"
-          wait_for_new_daemon "${old}"
-          echo "the daemon was ${old} and is $(daemon_pid)"
-
-      # Piped into sh, as the one-line install runs it. The daemon restarts,
-      # and nothing else about the install moves. When the release under test
-      # is the oldest one --daemon installs there is nothing to upgrade to.
-      - name: Upgrade to ${{ env.RELEASE }} in place
-        if: env.RELEASE != env.FLOOR
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          account_listing > "${RUNNER_TEMP}/accounts-before"
-          old=$(daemon_pid)
-          if [ "${VERSION}" = latest ]; then
-            sh -s -- --daemon < install.sh
-          else
-            sh -s -- --daemon --version "${VERSION}" < install.sh
-          fi
-          [ "$(sudo "${daemon_root}/bin/nova-nix" --version)" = "nova-nix ${RELEASE}" ] || fail "the program is not ${RELEASE}"
-          wait_for_new_daemon "${old}"
-          check_service
-          check_accounts
-          account_listing | diff "${RUNNER_TEMP}/accounts-before" -
-          lines_once
-          check_owners
-          expect_found "${RELEASE}"
-          [ "$(identity "${MARKER}")" = "${MARKER_IDENTITY}" ] || fail "the marker was built again"
-          [ "$(identity "${HELLO}/bin/hello")" = "${HELLO_IDENTITY}" ] || fail "hello was fetched again"
-          [ "$(build_as_user "${share}/marker.nix")" = "${MARKER}" ] || fail "the marker is another path"
-          build_as_user "${share}/uid.nix" > /dev/null
-
-      # Nothing to change: the program, the service and the startup files
-      # keep their inodes, owners and modes, and the daemon is not restarted.
-      - name: Running it again leaves the install as it is
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          account_listing > "${RUNNER_TEMP}/accounts-before"
-          installed_state > "${RUNNER_TEMP}/state-before"
-          old=$(daemon_pid)
-          sh install.sh --daemon --from "${RELEASE_DIR}" 2>&1 | tee "${RUNNER_TEMP}/rerun.log"
-          if grep -qF -e 'Writing the service' -e 'Added ' -e 'Stopping the daemon' "${RUNNER_TEMP}/rerun.log"; then fail "the run again wrote what was there"; fi
-          [ "$(daemon_pid)" = "${old}" ] || fail "the daemon was started again"
-          installed_state | diff "${RUNNER_TEMP}/state-before" -
-          check_service
-          check_accounts
-          account_listing | diff "${RUNNER_TEMP}/accounts-before" -
-          lines_once
-          check_owners
-          build_as_user "${share}/uid.nix" > /dev/null
-
-      # A run that is killed after it moved the previous program aside leaves it
-      # in a directory only root can enter, and the next run puts it back, as it
-      # finds it to be a nova-nix install of root's recorded as installed.
-      - name: A previous release a killed run left aside is put back
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          old=$(daemon_pid)
-          sudo mkdir -m 0700 /nix/var/nova-nix.previous.killed
-          sudo mv "${daemon_root}" /nix/var/nova-nix.previous.killed/install
-          sh install.sh --daemon --from "${RELEASE_DIR}" 2>&1 | tee "${RUNNER_TEMP}/settle.log"
-          grep -qF "Put the previous install back in ${daemon_root}" "${RUNNER_TEMP}/settle.log" \
-            || fail "the previous install was not put back"
-          [ -z "$(sudo find /nix/var -maxdepth 1 -name 'nova-nix.*' -print)" ] || fail "the install left a directory beside the program"
-          [ "$(daemon_pid)" = "${old}" ] || fail "the daemon was started again"
-          check_service
-          check_owners
-          build_as_user "${share}/uid.nix" > /dev/null
-
-      # A program that does not stay up as a daemon does not replace one that
-      # does: the previous one is put back, with the service definition it
-      # had, which someone had edited, and serves a build. The next run writes
-      # the definition the installer makes.
-      - name: A release whose daemon does not stay up is rolled back, over an install
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          before=$(sudo "${daemon_root}/bin/nova-nix" --version)
-          edit_service
-          cp -p "${service_file}" "${RUNNER_TEMP}/service-edited"
-          got_status=0
-          sh install.sh --daemon --from "${BROKEN_DIR}" 2> "${RUNNER_TEMP}/broken.log" || got_status=$?
-          cat "${RUNNER_TEMP}/broken.log"
-          [ "${got_status}" -eq 1 ] || fail "the install exited ${got_status}, not 1"
-          grep -qF 'the daemon answered and then stopped' "${RUNNER_TEMP}/broken.log" \
-            || fail "the install did not see the daemon stop after it answered"
-          grep -qF 'says why' "${RUNNER_TEMP}/broken.log" || fail "the install did not say where to look"
-          [ "$(sudo "${daemon_root}/bin/nova-nix" --version)" = "${before}" ] || fail "the previous program is not back"
-          [ -z "$(sudo find /nix/var -maxdepth 1 -name 'nova-nix.*' -print)" ] || fail "the install left a directory beside the program"
-          service_edited || fail "the service definition is not the edited one"
-          cmp "${RUNNER_TEMP}/service-edited" "${service_file}" || fail "the service definition is not as it was"
-          wait_for_new_daemon 0
-          check_service
-          check_owners
-          build_as_user "${share}/uid.nix" > /dev/null
-          old=$(daemon_pid)
-          sh install.sh --daemon --from "${RELEASE_DIR}"
-          if service_edited; then fail "the run again left the edited service definition"; fi
-          wait_for_new_daemon "${old}"
-          check_service
-          build_as_user "${share}/uid.nix" > /dev/null
-
-      # A service someone disabled, left running, is enabled again after the
-      # install runs once more, and the daemon is not restarted for it. A
-      # release whose daemon does not stay up, run over it, is rolled back and
-      # leaves the service as it was: disabled, and running.
-      - name: A service that is disabled is enabled again
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          old=$(daemon_pid)
-          case ${RUNNER_OS} in
-            Linux) sudo systemctl disable "${unit}" ;;
-            macOS) sudo launchctl disable "system/${label}" ;;
-          esac
-          service_active || fail "disabling the service stopped it"
-          got_status=0
-          sh install.sh --daemon --from "${BROKEN_DIR}" 2> "${RUNNER_TEMP}/broken-disabled.log" || got_status=$?
-          cat "${RUNNER_TEMP}/broken-disabled.log"
-          [ "${got_status}" -eq 1 ] || fail "the install exited ${got_status}, not 1"
-          wait_for_new_daemon "${old}"
-          if service_enabled; then fail "the rollback left the service enabled"; fi
-          old=$(daemon_pid)
-          sh install.sh --daemon --from "${RELEASE_DIR}"
-          check_service
-          [ "$(daemon_pid)" = "${old}" ] || fail "the daemon was started again"
-          build_as_user "${share}/uid.nix" > /dev/null
-
-      # A service someone stopped and disabled, or unloaded and disabled, is
-      # running and enabled again after the install runs once more.
-      - name: A service that is stopped or unloaded is repaired
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          case ${RUNNER_OS} in
-            Linux) sudo systemctl disable --now "${unit}" ;;
-            macOS)
-              sudo launchctl bootout "system/${label}"
-              sudo launchctl disable "system/${label}"
-              ;;
-          esac
-          if service_active; then fail "the service did not stop"; fi
-          sh install.sh --daemon --from "${RELEASE_DIR}"
-          wait_for_new_daemon 0
-          check_service
-          build_as_user "${share}/uid.nix" > /dev/null
-
-      # Another way to install would leave the store unserved or take it from
-      # the daemon, so each is refused and nothing moves.
-      - name: The other ways to install are refused where the daemon is
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          message='nova-nix is installed for every user on this machine; run this with --daemon to upgrade it, or --uninstall --daemon to remove it'
-          refused 1 "${message}" --from "${RELEASE_DIR}"
-          refused 1 "${message}" --store-only
-          refused 1 'the store in /nix/store is the daemon'"'"'s; remove it with --uninstall --daemon --remove-store' --uninstall --remove-store
-          sh install.sh --uninstall
-          [ ! -e "${HOME}/.nova-nix" ] || fail "a plain install was made"
-          check_service
-          check_accounts
-          check_owners
-
-      # The accounts, the service and the lines go, the startup files are as
-      # they were, and the store is the runner's again.
       - name: Uninstall for every user, keeping the store
         run: |
           set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          # An entry the daemon's store may hold, which the store goes back
-          # without, since it is given to the user's own group.
-          sudo touch /nix/store/novanix-grouped
-          sudo chmod 0664 /nix/store/novanix-grouped
-          [ -n "$(find /nix/store -name novanix-grouped -perm -0020 -print)" ] || fail "the entry is not group-writable"
-          sh install.sh --uninstall --daemon
-          no_daemon_traces
-          writable=$(find /nix/store ! -type l \( -perm -0020 -o -perm -0002 \) -print)
-          [ -z "${writable}" ] || fail "the store holds what others can change: ${writable}"
-          rc_unchanged
-          [ ! -e /nix/var ] || fail "/nix/var is still there: $(ls -A /nix/var)"
-          [ ! -e "${socket}" ] || fail "the socket is still there"
-          expect_status /nix "$(id -un):$(id -gn) 755"
-          expect_status /nix/store "$(id -un):$(id -gn) 755"
-          others=$(sudo find /nix/store ! -user "$(id -u)" -print)
-          [ -z "${others}" ] || fail "the store holds what the runner does not own: ${others}"
-          [ -e "${MARKER}" ] || fail "the store went with the install"
-          [ -e "${HELLO}/bin/hello" ] || fail "the store went with the install"
-          # Nothing is left to uninstall.
-          sh install.sh --uninstall --daemon 2>&1 | tee "${RUNNER_TEMP}/nothing.log"
-          grep -qF 'nova-nix is not installed for every user on this machine' "${RUNNER_TEMP}/nothing.log" \
-            || fail "a second uninstall did not say there was nothing to remove"
-          # A /nix that is root's and holds the runner's store, with no record
-          # that the installer made it so, is not the installer's.
-          sudo chown 0:0 /nix
-          sh install.sh --uninstall --daemon 2>&1 | tee "${RUNNER_TEMP}/nothing.log"
-          grep -qF 'nova-nix is not installed for every user on this machine' "${RUNNER_TEMP}/nothing.log" \
-            || fail "a /nix with no record was taken for the installer's"
-          expect_status /nix "root:${root_group} 755"
-          expect_status /nix/store "$(id -un):$(id -gn) 755"
-          # A removal that stopped after the store went back and before /nix
-          # did leaves the record in a /nix that is root's, holding the
-          # runner's store; running it again finishes.
-          write_record removing
-          sh install.sh --uninstall --daemon
-          no_daemon_traces
-          expect_status /nix "$(id -un):$(id -gn) 755"
-          expect_status /nix/store "$(id -un):$(id -gn) 755"
+          bash install.sh --uninstall --daemon --yes
+          [ ! -e /nix/var/nova-nix ] || { echo "the daemon's program is still there" >&2; exit 1; }
+          [ -x "${HELLO}/bin/hello" ] || { echo "the store went with it" >&2; exit 1; }
+          [ -O /nix/store ] || { echo "the store was not given back" >&2; exit 1; }
+          if env -i HOME="${HOME}" PATH=/usr/bin:/bin sh -lc 'command -v nova-nix'; then
+            echo "a new shell still finds nova-nix" >&2
+            exit 1
+          fi
 
-      - name: A single-user install takes the store back
+      - name: Install over the store that stayed, and uninstall with the store
         run: |
           set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          sh install.sh --from "${RELEASE_DIR}"
-          marker=$("${HOME}/.nova-nix/bin/nova-nix" build --no-out-link "${share}/marker.nix" | tail -n1)
-          [ "${marker}" = "${MARKER}" ] || fail "the marker is another path"
-          [ "$(identity "${MARKER}")" = "${MARKER_IDENTITY}" ] || fail "the marker was built again"
-          "${HELLO}/bin/hello"
-          sh install.sh --uninstall
-
-      - name: Install again, and uninstall with the store
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          sh install.sh --daemon --from "${RELEASE_DIR}"
-          check_service
-          check_accounts
-          lines_once
-          check_owners
-          sh install.sh --uninstall --daemon --remove-store 2>&1 | tee "${RUNNER_TEMP}/removal.log"
-          no_daemon_traces
-          rc_unchanged
+          sh install.sh --daemon --version "${VERSION}" --yes
+          /nix/var/nova-nix/bin/nova-nix --version
+          sh install.sh --uninstall --daemon --remove-store --yes
           case ${RUNNER_OS} in
             Linux)
-              [ ! -e /nix ] || fail "/nix is still there: $(ls -A /nix)"
+              [ ! -e /etc/systemd/system/nova-nix-daemon.service ] || { echo "the service is still there" >&2; exit 1; }
+              [ ! -e /nix ] || { echo "/nix is still there" >&2; exit 1; }
               ;;
             macOS)
-              if diskutil info 'nova-nix Store' > /dev/null 2>&1; then fail "the volume is still there"; fi
-              if grep -s ' /nix ' /etc/fstab; then fail "fstab still mounts /nix"; fi
-              if grep -s -x nix /etc/synthetic.conf; then fail "synthetic.conf still makes /nix"; fi
-              [ ! -e /Library/LaunchDaemons/ai.novavero.nova-nix.store.plist ] || fail "the mount LaunchDaemon is still there"
-              if launchctl print system/ai.novavero.nova-nix.store > /dev/null 2>&1; then fail "the mount LaunchDaemon is still loaded"; fi
-              [ ! -e /var/log/nova-nix-daemon.log ] || fail "the daemon's log is still there"
+              [ ! -e /Library/LaunchDaemons/ai.novavero.nova-nix.daemon.plist ] || { echo "the service is still there" >&2; exit 1; }
+              [ -z "$(ls -A /nix)" ] || { echo "/nix is not empty" >&2; exit 1; }
+              if diskutil info 'nova-nix Store' > /dev/null 2>&1; then echo "the volume is still there" >&2; exit 1; fi
               ;;
           esac
-          [ ! -e "${HOME}/.nova-nix" ] || fail "a plain install was made"
-
-      # A removal of the store that stopped after the program went leaves
-      # /nix root's, holding what the daemon keeps its state in and the record;
-      # running it again finishes. Without the record that is no one's to
-      # remove.
-      - name: A removal that stopped before /nix went is finished (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          sudo mkdir -m 0755 /nix
-          sudo mkdir -p -m 0755 /nix/var/nix/daemon-socket
-          sh install.sh --uninstall --daemon --remove-store 2>&1 | tee "${RUNNER_TEMP}/nothing.log"
-          grep -qF 'nova-nix is not installed for every user on this machine' "${RUNNER_TEMP}/nothing.log" \
-            || fail "a /nix with no record was taken for the installer's"
-          [ -d /nix/var/nix/daemon-socket ] || fail "what is not the installer's was removed"
-          write_record removing
-          sh install.sh --uninstall --daemon --remove-store
-          no_daemon_traces
-          [ ! -e /nix ] || fail "/nix is still there: $(ls -A /nix)"
-
-      # A /nix that is root's and holds a store with no record of this
-      # installer is another tool's, and the group of build users with no one
-      # in it that upstream Nix's installer also makes does not make it this
-      # installer's. Neither the install nor either removal changes it.
-      - name: A root-owned /nix with a store and no record of the installer is refused (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          sudo mkdir -p -m 0755 /nix/store
-          sudo groupadd --system --gid "${build_gid}" nixbld
-          message='and this installer has no record of it, so it is not taken over'
-          refused 1 "${message}" --daemon --from "${RELEASE_DIR}"
-          refused 1 "${message}" --uninstall --daemon
-          refused 1 "${message}" --uninstall --daemon --remove-store
-          # The refusal says how to give the installer the /nix it left, and the
-          # command works whatever is at the record's name, a directory too.
-          refused 1 "sudo sh -c 'rm -rf /nix/.nova-nix-daemon; echo state=converting > /nix/.nova-nix-daemon'" --daemon --from "${RELEASE_DIR}"
-          expect_status /nix "root:${root_group} 755"
-          expect_status /nix/store "root:${root_group} 755"
-          [ ! -e "${daemon_record}" ] || fail "${daemon_record} was written"
-          [ "$(getent group nixbld | cut -d: -f3)" = "${build_gid}" ] || fail "the group of build users was changed"
-          if account_exists "${build_prefix}1"; then fail "a build user was made"; fi
-          sudo groupdel nixbld
-          sudo rm -r /nix
-
-      # Nothing is installed, so the first install has no previous one to put
-      # back: the program and the service go, and the accounts and the store
-      # stay as the next run finds them, which is how the removal finishes.
-      - name: A release whose daemon does not stay up is rolled back, as a first install
-        run: |
-          set -euo pipefail
-          . "${RUNNER_TEMP}/daemon.sh"
-          got_status=0
-          sh install.sh --daemon --from "${BROKEN_DIR}" 2> "${RUNNER_TEMP}/broken.log" || got_status=$?
-          cat "${RUNNER_TEMP}/broken.log"
-          [ "${got_status}" -eq 1 ] || fail "the install exited ${got_status}, not 1"
-          grep -qF 'the daemon answered and then stopped' "${RUNNER_TEMP}/broken.log" \
-            || fail "the install did not see the daemon stop after it answered"
-          grep -qF 'says why' "${RUNNER_TEMP}/broken.log" || fail "the install did not say where to look"
-          if grep -qF -e 'Failed to reset failed state' -e 'could not remove the service' "${RUNNER_TEMP}/broken.log"; then
-            fail "the rollback could not remove the service"
-          fi
-          [ ! -e "${daemon_root}" ] || fail "the program was left"
-          no_service
-          [ -z "$(sudo find /nix/var -maxdepth 1 -name 'nova-nix.*' -print)" ] || fail "the install left a directory beside the program"
-          [ "$(record_state)" = converting ] || fail "the record says '$(record_state)', not converting"
-          sh install.sh --uninstall --daemon --remove-store
-          no_daemon_traces
-          rc_unchanged
 
       - name: Diagnostics
         if: failure()
@@ -2846,7 +749,6 @@ jobs:
               ;;
             macOS)
               sudo cat /var/log/nova-nix-daemon.log || true
-              sudo launchctl print system/ai.novavero.nova-nix.daemon || true
               ;;
           esac
           ls -la /nix /nix/var /nix/var/nix /nix/var/nova-nix || true

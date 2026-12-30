@@ -29,10 +29,13 @@ installers change the machine they run on, so try a change on one you can reset.
 The Test workflow runs the installers and the action on Windows, macOS and Linux
 for every pull request.
 
-Before you push, check `install.sh` with shellcheck:
+Before you push, check `install.sh` with shellcheck, and what it does itself
+with its check, which installs nothing and downloads nothing. It runs with the
+shell named, and CI runs it with `sh`, `dash` and `bash`:
 
 ```console
-$ shellcheck --shell=sh install.sh
+$ shellcheck install.sh .github/check-install-sh.sh
+$ .github/check-install-sh.sh sh
 ```
 
 - Keep each pull request to one change.
