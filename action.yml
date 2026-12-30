@@ -196,7 +196,7 @@ runs:
     - name: Set up the store
       if: runner.os != 'Windows'
       shell: bash
-      run: sh "${GITHUB_ACTION_PATH}/install.sh" --store-only
+      run: sh "${GITHUB_ACTION_PATH}/install.sh" --store-only --yes
 
     - name: Set up the store
       if: runner.os == 'Windows'
